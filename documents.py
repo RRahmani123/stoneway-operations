@@ -99,7 +99,313 @@ def agreement_page_html(doc, v, rev):
     </article>"""
 
 
+# Quote-only pagination. Both the browser preview and PDF use the same measured
+# page plan; contracts and invoices continue to use their existing templates.
+QUOTE_WIDTH = 550
+QUOTE_TOP = 764
+QUOTE_BOTTOM = 50
+QUOTE_HEIGHT = QUOTE_TOP - QUOTE_BOTTOM
+
+
+def _quote_layout(doc, v, rev):
+    company = v.get("company") or {}
+    blue, green, edge = colors.HexColor(BLUE), colors.HexColor(GREEN), colors.HexColor(BORDER)
+    normal = ParagraphStyle("Quote normal", fontName="Helvetica", fontSize=9.1, leading=11.5,
+                            textColor=colors.HexColor("#15212a"), splitLongWords=True)
+    right = ParagraphStyle("Quote right", parent=normal, alignment=TA_RIGHT)
+    white = ParagraphStyle("Quote white", parent=normal, textColor=colors.white, fontName="Helvetica-Bold")
+    bold = ParagraphStyle("Quote bold", parent=normal, fontName="Helvetica-Bold")
+    heading = ParagraphStyle("Quote heading", parent=normal, fontSize=14, leading=17)
+    hright = ParagraphStyle("Quote heading right", parent=heading, alignment=TA_RIGHT, fontName="Helvetica-Bold")
+
+    def p(value, style=normal):
+        return Paragraph(e(value if value is not None else "").replace("\n", "<br/>"), style)
+
+    def height(parts):
+        return sum(part.wrap(QUOTE_WIDTH, 1000000)[1] for part in parts)
+
+    def table(rows, widths, labels_blue=True, values_right=False, header=None):
+        values = [[p(header, white), ""]] if header else []
+        values.extend([p(label, white if labels_blue else normal), p(value or "—", right if values_right else normal)]
+                      for label, value in rows)
+        style = [("GRID", (0,0), (-1,-1), .55, edge), ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
+                 ("LEFTPADDING", (0,0), (-1,-1), 5), ("RIGHTPADDING", (0,0), (-1,-1), 5),
+                 ("TOPPADDING", (0,0), (-1,-1), 3), ("BOTTOMPADDING", (0,0), (-1,-1), 3)]
+        if labels_blue:
+            style.append(("BACKGROUND", (0,0), (0,-1), blue))
+        if header:
+            style += [("SPAN", (0,0), (1,0)), ("BACKGROUND", (0,0), (-1,0), blue)]
+        t = Table(values, colWidths=widths, hAlign="LEFT")
+        t.setStyle(TableStyle(style))
+        return t
+
+    no_padding = [("LEFTPADDING", (0,0), (-1,-1), 0), ("RIGHTPADDING", (0,0), (-1,-1), 0),
+                  ("TOPPADDING", (0,0), (-1,-1), 0), ("BOTTOMPADDING", (0,0), (-1,-1), 0)]
+    def head(continued):
+        label = "Quotation (continued)" if continued else "Quotation"
+        t = Table([[p(company.get("name", "Stoneway Landscaping & Renovation"), heading), p(label, hright)]],
+                  colWidths=[320,230])
+        t.setStyle(TableStyle(no_padding + [("LINEBELOW", (0,0), (-1,-1), 1.6, colors.black),
+                                            ("BOTTOMPADDING", (0,0), (-1,-1), 6),
+                                            ("VALIGN", (0,0), (-1,-1), "BOTTOM")]))
+        return t
+
+    logo = Drawing(282,134)
+    logo.add(Polygon([15,57,14,73,25,92,46,106,68,117,85,134,82,111,65,86,36,70],fillColor=green,strokeColor=None))
+    logo.add(Polygon([16,57,30,82,55,102,85,134,63,95,42,79],fillColor=colors.white,strokeColor=None))
+    logo.add(Polygon([43,61,62,88,114,88,91,61],fillColor=green,strokeColor=None))
+    logo.add(Polygon([102,61,140,92,179,61,160,61,140,78,120,61],fillColor=green,strokeColor=None))
+    logo.add(Rect(136,61,10,12,fillColor=green,strokeColor=None))
+    logo.add(String(140,26,"STONEWAY",fontName="Helvetica-Bold",fontSize=36,fillColor=green,textAnchor="middle"))
+    logo.add(String(140,8,"LANDSCAPE & RENOVATION",fontName="Helvetica-Bold",fontSize=12,fillColor=colors.HexColor("#15212a"),textAnchor="middle"))
+    left=[table(detail_rows(doc,v,rev),[112,126]),Spacer(1,6),p("RECIPIENT",bold),Spacer(1,3),
+          table(recipient_rows(v),[72,166])]
+    top=Table([[left,logo]],colWidths=[250,300],hAlign="LEFT")
+    top.setStyle(TableStyle(no_padding + [("VALIGN",(0,0),(-1,-1),"MIDDLE")]))
+    first_head=[head(False),Spacer(1,10),top,Spacer(1,10)]
+    reference = f"Quote {doc['number']} | Revision R{rev:02d} | {v.get('client','')}"
+    later_head=[head(True),Spacer(1,8),p(reference,bold),Spacer(1,3),p(v.get("title")),Spacer(1,12)]
+
+    def row_values(row):
+        if row.get("blank"):
+            return ["","","",""]
+        desc = ("(continued) " if row.get("continued") else "") + row["desc"]
+        if row.get("continued"):
+            return [p(desc), "", "", ""]
+        return [p(desc),p(format(float(row["qty"]),"g"),right),p(money(row["price"]),right),
+                p(money(decimal(row["qty"])*decimal(row["price"])),right)]
+
+    def item_table(rows):
+        data=[[p("Descriptions",white),p("Qty",white),p("Price",white),p("Total",white)]]
+        data.extend(row_values(row) for row in rows)
+        t=Table(data,colWidths=[286,56,104,104],repeatRows=1,hAlign="LEFT")
+        t.setStyle(TableStyle([("GRID",(0,0),(-1,-1),.55,edge),("BACKGROUND",(0,0),(-1,0),blue),
+                               ("VALIGN",(0,0),(-1,-1),"TOP"),("LEFTPADDING",(0,0),(-1,-1),5),
+                               ("RIGHTPADDING",(0,0),(-1,-1),5),("TOPPADDING",(0,0),(-1,-1),5),
+                               ("BOTTOMPADDING",(0,0),(-1,-1),5)]))
+        return t
+
+    header_height=height([item_table([])])
+    def row_height(row):
+        return height([item_table([row])])-header_height
+
+    co,pay=footer_rows(doc,v,rev,company)
+    bottom=Table([[table(co,[100,175],False,header="Company Details"),
+                   table(pay,[108,167],False,header="Payment Details")]],colWidths=[275,275],hAlign="LEFT")
+    bottom.setStyle(TableStyle(no_padding + [("VALIGN",(0,0),(-1,-1),"TOP")]))
+    def note_box(text, width, continued, min_height):
+        label="Note to Client (continued)" if continued else "Note to Client"
+        box=Table([[p(text)]],colWidths=[width],minRowHeights=[min_height])
+        box.setStyle(TableStyle([("BOX",(0,0),(-1,-1),.6,edge),("VALIGN",(0,0),(-1,-1),"TOP"),
+                                 ("TOPPADDING",(0,0),(-1,-1),5),("BOTTOMPADDING",(0,0),(-1,-1),5)]))
+        return [p(label,bold),Spacer(1,3),box]
+
+    def summary_parts(text, continued):
+        total=table(total_rows(v),[116,108],values_right=True)
+        total.setStyle(TableStyle([("BACKGROUND",(1,-1),(1,-1),colors.HexColor("#e7f1fb")),
+                                   ("LINEABOVE",(0,-1),(-1,-1),1.0,edge)]))
+        summary=Table([[note_box(text,308,continued,55),total]],colWidths=[322,228],hAlign="LEFT")
+        summary.setStyle(TableStyle(no_padding + [("VALIGN",(0,0),(-1,-1),"TOP")]))
+        return [Spacer(1,10),summary,Spacer(1,10),bottom]
+
+    def note_parts(text, continued):
+        return [Spacer(1,10)]+note_box(text,550,continued,22)
+
+    pages=[]
+    def new_page():
+        top_parts=first_head if not pages else later_head
+        capacity=QUOTE_HEIGHT-height(top_parts)
+        if capacity < header_height+30:
+            raise ValueError("Company or recipient details are too long for the quotation page.")
+        page={"heading":top_parts,"capacity":capacity,"rows":[],"row_height":0.,
+              "note":None,"note_continued":False,"final":False}
+        pages.append(page)
+        return page
+    page=new_page()
+    later_capacity=QUOTE_HEIGHT-height(later_head)
+
+    def remaining(page):
+        return page["capacity"]-page["row_height"]-(header_height if page["rows"] else 0)
+
+    def room_for_row(page):
+        return remaining(page)-(0 if page["rows"] else header_height)
+
+    def add_row(page,row):
+        page["rows"].append(row)
+        page["row_height"]+=row_height(row)
+
+    def fit_prefix(text,measure,limit):
+        """Split an oversized description/note at a word boundary where possible."""
+        if measure(text)<=limit:
+            return text,""
+        lo,hi=0,len(text)
+        while lo<hi:
+            mid=(lo+hi+1)//2
+            if measure(text[:mid])<=limit:
+                lo=mid
+            else:
+                hi=mid-1
+        if not lo:
+            return "",text
+        boundary=max(text.rfind(" ",0,lo+1),text.rfind("\n",0,lo+1))
+        if boundary>int(lo*.65):
+            lo=boundary
+        return text[:lo].rstrip(),text[lo:].lstrip()
+
+    # Fill each page with whole rows first; split only a row too tall to fit on
+    # an otherwise empty continuation page. Money appears on its first fragment.
+    for item in v.get("items",[]):
+        row={"desc":str(item.get("desc","")),"qty":item["qty"],"price":item["price"],"continued":False}
+        while True:
+            rh=row_height(row)
+            if rh<=room_for_row(page)+.001:
+                add_row(page,row)
+                break
+            if rh<=later_capacity-header_height+.001:
+                page=new_page()
+                add_row(page,row)
+                break
+            def measure(text):
+                return row_height({**row,"desc":text})
+            prefix,rest=fit_prefix(row["desc"],measure,room_for_row(page))
+            if not prefix:
+                if not page["rows"] and page is not pages[0]:
+                    raise ValueError("A quotation line cannot fit on the page.")
+                page=new_page()
+                continue
+            add_row(page,{**row,"desc":prefix})
+            if not rest:
+                break
+            row={**row,"desc":rest,"continued":True}
+            page=new_page()
+
+    notes=str(v.get("notes") or "")
+    continued=False
+    # Extremely long notes are allowed to continue on their own pages. The
+    # final note fragment, complete financial summary and payment details stay together.
+    while height(summary_parts(notes,continued))>later_capacity+.001:
+        prefix,rest=fit_prefix(notes,lambda t:height(note_parts(t,continued)),remaining(page))
+        if not prefix:
+            if not page["rows"] and page is not pages[0]:
+                raise ValueError("The quotation note cannot fit on a page.")
+            page=new_page()
+            continue
+        page["note"]=prefix
+        page["note_continued"]=continued
+        continued=True
+        notes=rest or "See preceding page."
+        page=new_page()
+
+    final_height=height(summary_parts(notes,continued))
+    if final_height>remaining(page)+.001:
+        # Keep the last priced row with the summary where possible; do not
+        # remove a row from a page if that would produce an empty continuation.
+        last=page["rows"][-1] if len(page["rows"])>1 else None
+        if last and header_height+row_height(last)+final_height<=later_capacity+.001:
+            page["rows"].pop()
+            page["row_height"]-=row_height(last)
+            page=new_page()
+            add_row(page,last)
+        else:
+            page=new_page()
+
+    # Preserve the familiar seven-row minimum on short one-page quotes, but
+    # never create an extra page just to show empty lines.
+    if len(pages)==1:
+        for _ in range(max(0,7-len(page["rows"]))):
+            blank={"blank":True}
+            extra=row_height(blank)+(0 if page["rows"] else header_height)
+            if extra+final_height<=remaining(page)+.001:
+                add_row(page,blank)
+            else:
+                break
+
+    page["note"]=notes
+    page["note_continued"]=continued
+    page["final"]=True
+
+    for page in pages:
+        parts=list(page["heading"])
+        if page["rows"]:
+            parts.append(item_table(page["rows"]))
+        if page["final"]:
+            parts.extend(summary_parts(page["note"],page["note_continued"]))
+        elif page["note"] is not None:
+            parts.extend(note_parts(page["note"],page["note_continued"]))
+        if height(parts)>QUOTE_HEIGHT+.01:
+            raise ValueError("Quotation page layout exceeds the available printable area.")
+        page["parts"]=parts
+    return pages
+
+
+def _quote_html(doc,v,rev):
+    pages=_quote_layout(doc,v,rev)
+    company=v.get("company") or {}
+    co,pay=footer_rows(doc,v,rev,company)
+    name=e(company.get("name","Stoneway Landscaping & Renovation"))
+    result=[]
+    for index,page in enumerate(pages,1):
+        title="Quotation" if index==1 else "Quotation (continued)"
+        heading=f'<div class="sw-paper-heading"><span>{name}</span><strong>{title}</strong></div>'
+        if index==1:
+            heading+=f'''<div class="sw-paper-top"><div>{html_table(detail_rows(doc,v,rev))}
+            <div class="sw-recipient">RECIPIENT</div>{html_table(recipient_rows(v),"recipient")}</div>
+            <div class="sw-wordmark"><div class="sw-mark"><i></i><b></b><em></em></div><strong>STONEWAY</strong><small>LANDSCAPE &amp; RENOVATION</small></div></div>'''
+        else:
+            heading+=f'<div style="font-size:12px;margin:0 0 12px"><b>Quote {e(doc["number"])} | Revision R{rev:02d} | {e(v.get("client"))}</b><div>{e(v.get("title"))}</div></div>'
+        rows=[]
+        for row in page["rows"]:
+            if row.get("blank"):
+                rows.append('<tr class="blank"><td>&nbsp;</td><td></td><td></td><td></td></tr>')
+            elif row.get("continued"):
+                rows.append(f'<tr><td>(continued) {e(row["desc"])}</td><td></td><td></td><td></td></tr>')
+            else:
+                rows.append(f'<tr><td>{e(row["desc"])}</td><td class="num">{e(format(float(row["qty"]),"g"))}</td><td class="num">{money(row["price"])}</td><td class="num">{money(decimal(row["qty"])*decimal(row["price"]))}</td></tr>')
+        item_html=('<table class="sw-doc-table sw-items"><thead><tr><th>Descriptions</th><th>Qty</th><th>Price</th><th>Total</th></tr></thead><tbody>'+"".join(rows)+'</tbody></table>') if rows else ""
+        extra=""
+        if page["note"] is not None:
+            note_label="Note to Client (continued)" if page["note_continued"] else "Note to Client"
+            note=f'<div><b>{note_label}</b><div class="sw-note">{e(page["note"])}</div></div>'
+            if page["final"]:
+                extra=f'''<div class="sw-paper-summary">{note}{html_table(total_rows(v),"totals")}</div>
+                <div class="sw-paper-foot"><div><div class="sw-blue-title">Company Details</div>{html_table(co,"foot")}</div><div><div class="sw-blue-title">Payment Details</div>{html_table(pay,"foot")}</div></div>'''
+            else:
+                extra=f'<div style="margin-top:13px">{note}</div>'
+        cont="Continued on next page" if index<len(pages) else ""
+        footer=f'''<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;border-top:1px solid #5d6670;margin-top:22px;padding-top:7px;font-size:10px;color:#5d6670">
+        <span>{e(doc["number"])} | R{rev:02d} | Quotation</span><span>{cont}</span><span>Page {index} of {len(pages)}</span></div>'''
+        result.append(f'<article class="sw-paper">{heading}{item_html}{extra}{footer}</article>')
+    return "".join(result)
+
+
+def _quote_pdf(doc,v,rev):
+    from reportlab.pdfgen.canvas import Canvas
+    pages=_quote_layout(doc,v,rev)
+    buf=BytesIO()
+    canvas=Canvas(buf,pagesize=letter)
+    canvas.setTitle(f"{doc['number']} R{rev:02d}")
+    canvas.setAuthor((v.get("company") or {}).get("name","Stoneway"))
+    for index,page in enumerate(pages,1):
+        y=QUOTE_TOP
+        for part in page["parts"]:
+            _,h=part.wrapOn(canvas,QUOTE_WIDTH,1000000)
+            y-=h
+            part.drawOn(canvas,31,y)
+        canvas.setStrokeColor(colors.HexColor(BORDER));canvas.setLineWidth(.5)
+        canvas.line(31,30,581,30)
+        canvas.setFillColor(colors.HexColor(BORDER));canvas.setFont("Helvetica",8)
+        canvas.drawString(31,16,f"{doc['number']} | R{rev:02d} | Quotation")
+        if index<len(pages):
+            canvas.drawCentredString(306,16,"Continued on next page")
+        canvas.drawRightString(581,16,f"Page {index} of {len(pages)}")
+        canvas.showPage()
+    canvas.save()
+    return buf.getvalue()
+
+
 def html_preview(doc, v, rev):
+    if doc['type']=='Quote':
+        return _quote_html(doc,v,rev)
     company = v.get("company") or {}
     co, pay = footer_rows(doc, v, rev, company)
     rows = "".join(f'<tr><td>{e(x["desc"])}</td><td class="num">{e(format(float(x["qty"]), "g"))}</td><td class="num">{money(x["price"])}</td><td class="num">{money(decimal(x["qty"])*decimal(x["price"]))}</td></tr>' for x in v["items"])
@@ -118,6 +424,8 @@ def html_preview(doc, v, rev):
 
 
 def pdf_bytes(doc, v, rev):
+    if doc['type']=='Quote':
+        return _quote_pdf(doc,v,rev)
     company = v.get("company") or {}
     buf = BytesIO()
     pdf = SimpleDocTemplate(buf, pagesize=letter, rightMargin=31, leftMargin=31, topMargin=28, bottomMargin=34 if doc["type"] == "Contract" else 28,
