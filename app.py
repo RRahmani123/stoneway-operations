@@ -1,0 +1,764 @@
+"""Stoneway Operations — Streamlit entrypoint."""
+from __future__ import annotations
+
+import base64
+import copy
+import json
+import os
+import time
+from datetime import date, timedelta
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+
+import stoneway_data as M
+from documents import html_preview, pdf_bytes, TITLE, pretty_date
+
+st.set_page_config(page_title="Stoneway Operations", page_icon="🌿", layout="wide", initial_sidebar_state="expanded")
+st.markdown("""<style>
+[data-testid="stSidebar"]{background:#203c2a!important}
+[data-testid="stSidebar"] *, [data-testid="stSidebar"] label{color:#e8f0e9!important}
+[data-testid="stSidebar"] [data-baseweb="select"] *,[data-testid="stSidebar"] input{color:#243a2d!important}
+[data-testid="stSidebar"] button,[data-testid="stSidebar"] button *{color:#163c24!important}
+[data-testid="stSidebar"] [data-testid="stCaptionContainer"]{color:#b6cdb9!important}
+[data-testid="stSidebar"] h2{letter-spacing:-.6px;margin-bottom:0}
+.block-container{max-width:1500px;padding-top:2rem;padding-bottom:3rem}
+[data-testid="stMetric"]{border:1px solid #dce6dc;border-radius:12px;background:white;padding:15px 17px}
+[data-testid="stMetricValue"]{font-weight:750;letter-spacing:-.5px}
+.sw-overline{font-weight:700;color:#3b7747;text-transform:uppercase;letter-spacing:.07em;font-size:.79rem;margin-bottom:4px}
+.sw-blue-title{background:#226eae;color:#fff;padding:5px 8px;border:1px solid #5d6670;font-size:13px;font-weight:650;line-height:1.25}
+.sw-edit-header{background:#226eae;color:#fff;padding:7px 9px;border-radius:3px;font-weight:650;font-size:13px;margin-bottom:8px}
+.sw-paper{font-family:Arial,Helvetica,sans-serif;color:#15212a;font-size:13px;background:white;border:1px solid #ccd8ce;border-radius:3px;max-width:850px;margin:0 auto 15px;padding:24px;box-shadow:0 3px 12px #173c2010;box-sizing:border-box}
+.sw-paper-heading{display:flex;align-items:baseline;justify-content:space-between;gap:14px;padding-bottom:7px;border-bottom:2px solid #17222a;margin-bottom:12px;font-size:16px}
+.sw-paper-heading strong{white-space:nowrap;font-size:20px}
+.sw-paper-top{display:grid;grid-template-columns:1fr 1.15fr;gap:22px;align-items:center;margin-bottom:14px}
+.sw-paper .sw-doc-table{width:100%;table-layout:fixed;border-collapse:collapse;font-size:12.4px;margin:0;border:1px solid #5d6670}
+.sw-paper .sw-doc-table th,.sw-paper .sw-doc-table td{border:1px solid #5d6670;padding:4px 6px;color:#15212a;overflow-wrap:anywhere;vertical-align:middle;line-height:1.35}
+.sw-paper .sw-doc-table th{width:37%;background:#226eae;color:#fff;font-weight:600;text-align:left}
+.sw-paper .sw-doc-table.recipient td{background:#f0f6fb}
+.sw-recipient{font-size:12px;font-weight:700;margin:12px 0 3px}
+.sw-wordmark{text-align:center;color:#81b43b;min-width:0}
+.sw-wordmark strong{font-size:clamp(20px,4.2vw,46px);letter-spacing:2px;line-height:1.0;display:block}
+.sw-wordmark small{display:block;font-size:10px;font-weight:700;letter-spacing:1px;color:#272e29;margin-top:5px}
+.sw-mark{width:175px;max-width:100%;height:76px;position:relative;margin:0 auto 5px}
+.sw-mark i,.sw-mark b,.sw-mark em{position:absolute;display:block;background:#81b43b}
+.sw-mark i{width:70%;height:100%;left:0;top:0;clip-path:polygon(73% 0,65% 30%,50% 53%,34% 65%,16% 78%,4% 97%,0 72%,9% 52%,27% 36%,47% 23%)}
+.sw-mark b{height:32%;width:43%;left:25%;bottom:4%;transform:skewX(-36deg)}
+.sw-mark em{height:36%;width:37%;left:64%;bottom:1%;clip-path:polygon(0 92%,50% 0%,100% 92%,79% 92%,50% 35%,21% 92%)}
+.sw-paper .sw-items th,.sw-paper .sw-items td{padding:7px 6px;vertical-align:top;white-space:pre-wrap}
+.sw-paper .sw-items th:first-child{width:52%}.sw-paper .sw-items th:nth-child(2){width:10%}.sw-paper .sw-items th:nth-child(3),.sw-paper .sw-items th:nth-child(4){width:19%}
+.sw-paper .sw-items th:not(:first-child),.sw-paper .sw-items td.num{text-align:right;white-space:nowrap}
+.sw-paper .sw-items .blank td{height:20px;padding:0 6px}
+.sw-paper-summary{display:grid;grid-template-columns:1.4fr 1fr;gap:15px;margin:13px 0;align-items:start}
+.sw-paper .sw-note{white-space:pre-wrap;min-height:80px;border:1px solid #5d6670;padding:7px;margin-top:3px;font-size:12px}
+.sw-paper .totals th{width:54%}.sw-paper .totals td{text-align:right;white-space:nowrap}.sw-paper .totals tr:last-child td{font-weight:750;background:#e9f3fc}
+.sw-paper-foot{display:grid;grid-template-columns:1fr 1fr;gap:0}.sw-paper .foot th{background:white;color:#19252b;font-weight:500}
+.sw-sign{display:grid;grid-template-columns:1fr 1fr;gap:25px;margin-top:35px;font-size:12px}.sw-sign span{border-top:1px solid #5d6670;padding-top:6px}
+@media(max-width:650px){.sw-paper{padding:12px}.sw-paper-heading{font-size:12px}.sw-paper-heading strong{font-size:14px}.sw-paper-top{grid-template-columns:1fr}.sw-wordmark{grid-row:1}.sw-paper-summary,.sw-paper-foot{grid-template-columns:1fr;gap:8px}.sw-paper .sw-doc-table th,.sw-paper .sw-doc-table td{font-size:10px;padding:3px}}
+</style>""", unsafe_allow_html=True)
+
+SS = st.session_state
+
+
+def setting(name, default=""):
+    try:
+        return st.secrets.get(name, os.environ.get(name, default))
+    except (FileNotFoundError, KeyError):
+        return os.environ.get(name, default)
+
+
+MODE = str(setting("STONEWAY_MODE", "demo")).lower()
+SHARED = MODE == "shared"
+store = None
+if SHARED:
+    try:
+        store = M.Store(str(setting("DATABASE_URL", "")), str(setting("STONEWAY_SQLITE_PATH", "data/stoneway.sqlite3")))
+        store.initialize(str(setting("STONEWAY_ADMIN_EMAIL")), str(setting("STONEWAY_ADMIN_PASSWORD")),
+                         str(setting("STONEWAY_SEED_DEMO", "0")) == "1")
+        raw_state = store.load()
+    except Exception:
+        st.error("Shared mode could not initialize. Verify the database connection and administrator email/password in Streamlit Secrets. A new workspace requires a password of at least 12 characters.")
+        st.stop()
+    current_user = next((u for u in raw_state["users"] if u["id"] == SS.get("user_id") and u["active"]), None)
+    if not current_user:
+        st.markdown("### Stoneway Operations")
+        st.header("Sign in")
+        st.caption("Employee, administrator and assigned client access.")
+        if time.time() < SS.get("login_lock_until", 0):
+            st.error("Too many attempts. Try again later.")
+            st.stop()
+        with st.form("login", clear_on_submit=True):
+            email = st.text_input("Email")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign in", type="primary")
+        if submitted:
+            user = M.authenticate(raw_state, email, password)
+            if user:
+                SS["user_id"] = user["id"]
+                SS["login_attempts"] = 0
+                SS["nav_epoch"] = SS.get("nav_epoch", 0) + 1
+                st.rerun()
+            else:
+                SS["login_attempts"] = SS.get("login_attempts", 0) + 1
+                if SS["login_attempts"] >= 6:
+                    SS["login_lock_until"] = time.time() + 300
+                    SS["login_attempts"] = 0
+                st.error("Invalid email or password.")
+        st.stop()
+    role = current_user["role"]
+    user_name = current_user["name"]
+    allowed_ids = current_user.get("projectIds", [])
+else:
+    if "demo_workspace" not in SS:
+        SS["demo_workspace"] = M.seed()
+    raw_state = SS["demo_workspace"]
+    current_user = None
+    role = st.sidebar.selectbox("Preview role", ["admin", "employee", "client"],
+                                format_func=lambda r: {"admin": "Administrator", "employee": "Employee", "client": "Client preview"}[r],
+                                key="demo_role")
+    user_name = "Stoneway Team" if role != "client" else "Client preview"
+    allowed_ids = []
+    if role == "client" and raw_state["projects"]:
+        chosen = st.sidebar.selectbox("Preview client project", [p["id"] for p in raw_state["projects"]],
+                                      format_func=lambda pid: M.project_by_id(raw_state,pid)["name"])
+        allowed_ids = [chosen]
+
+data = M.scoped(raw_state, role, allowed_ids)
+admin = role == "admin"
+client = role == "client"
+
+
+def write(mutator, message="Saved."):
+    if not admin:
+        st.error("Administrator access required.")
+        return False, None
+    try:
+        new = copy.deepcopy(raw_state)
+        result = mutator(new)
+        if SHARED:
+            store.save(new, raw_state["revision"])
+        else:
+            M.encoded_state(new)
+            new["revision"] += 1
+            SS["demo_workspace"] = new
+        SS["flash"] = message
+        return True, result
+    except (ValueError, RuntimeError) as exc:
+        st.error(str(exc))
+        return False, None
+    except Exception:
+        st.error("Unable to save. Check database availability and refresh before retrying.")
+        return False, None
+
+
+def go(page, **values):
+    SS["page"] = page
+    SS["nav_epoch"] = SS.get("nav_epoch", 0) + 1
+    for key,val in values.items():
+        SS[key] = val
+    st.rerun()
+
+
+def success_rerun(ok):
+    if ok:
+        st.rerun()
+
+
+def date_value(raw=None):
+    try:
+        return date.fromisoformat(raw)
+    except (TypeError, ValueError):
+        return date.today()
+
+
+def header(title, desc):
+    st.title(title)
+    st.caption(desc)
+
+
+def table(rows, columns=None):
+    st.dataframe(pd.DataFrame(rows, columns=columns), width="stretch", hide_index=True)
+
+
+def all_tasks(projects):
+    rows = []
+    for p in projects:
+        for task in p["tasks"]:
+            rows.append({"Project": p["name"], "Task": task["name"], "Start": task["start"],
+                         "Finish": task["end"], **({"Assigned":task.get("assignee","")} if not client else {}),
+                         "Status":task["status"]})
+    return sorted(rows, key=lambda r:r["Start"])
+
+
+def doc_rows(docs):
+    return [{"Document": d["number"], "Client": M.latest(d)["client"], "Project": M.latest(d)["title"],
+             "Revision": d.get("currentRevision", len(d["versions"])), "Status": M.doc_status(d),
+             "Total": M.money(M.calc(M.latest(d))["total"])} for d in docs]
+
+
+def open_doc(doc_id):
+    document = M.doc_by_id(data, doc_id)
+    if not document:
+        st.error("Document unavailable.")
+        return
+    if client:
+        SS["client_doc"] = doc_id
+        st.rerun()
+    else:
+        go({"Quote":"Quotes","Contract":"Contracts","Invoice":"Invoices"}[document["type"]], selected_doc=doc_id, editing=None)
+
+
+def new_quote(project_id=None):
+    go("Quotes", editing={"kind":"Quote","id":None,"project":project_id}, editor_nonce=M.uid())
+
+# Side navigation
+st.sidebar.markdown("## 🟩 Stoneway")
+st.sidebar.caption("LANDSCAPING & RENOVATION")
+if not SHARED:
+    st.sidebar.info("Demo · Sample data only")
+else:
+    st.sidebar.caption(f"{user_name} · {role.title()}")
+pages = (["Overview"] if not client else []) + ["Projects","Schedule"] + (["Quotes","Contracts","Invoices","Payments","Company settings"] if admin else [])
+stored_page = SS.get("page", pages[0])
+if stored_page not in pages:
+    stored_page = pages[0]
+nav_key = f"nav_{role}_{SS.get('nav_epoch',0)}"
+page = st.sidebar.radio("Workspace", pages, index=pages.index(stored_page), label_visibility="collapsed", key=nav_key)
+if page != stored_page:
+    SS["editing"] = None
+SS["page"] = page
+if SHARED:
+    st.sidebar.caption("Click refresh to see recent team updates.")
+    if st.sidebar.button("Refresh workspace"):
+        st.rerun()
+    if st.sidebar.button("Sign out"):
+        SS.pop("user_id", None)
+        SS.pop("editing", None)
+        st.rerun()
+if SS.get("flash"):
+    st.toast(SS.pop("flash"))
+
+# Dashboard
+def overview():
+    header("Good day, Stoneway", "Your project portfolio and operational priorities.")
+    projects,docs=data["projects"],data["docs"]
+    active_projects=[p for p in projects if M.active(p)]
+    tasks=[t for t in all_tasks(active_projects) if t["Status"]!="Done"]
+    invoices=[d for d in docs if d["type"]=="Invoice" and d["status"]=="Issued"]
+    open_quotes=[d for d in docs if d["type"]=="Quote" and d["status"] in {"Draft","Sent"}]
+    cols=st.columns(4)
+    cols[0].metric("Active projects",len(active_projects))
+    cols[1].metric("Scheduled work",len(tasks))
+    if admin:
+        cols[2].metric("Open quotes",len(open_quotes))
+        cols[3].metric("Outstanding invoices",M.money(sum(M.balance(d) for d in invoices)))
+    else:
+        cols[2].metric("In progress",sum(p["status"]=="In progress" for p in projects))
+        cols[3].metric("Completed",sum(p["status"]=="Completed" for p in projects))
+    if admin:
+        c,d=st.columns(2)
+        if c.button("＋ New project",type="primary",width="stretch"):
+            go("Projects", project_form=True, selected_project=None)
+        if d.button("＋ New quote",width="stretch"):
+            new_quote()
+    left,right=st.columns([1.4,1])
+    with left:
+        st.subheader("Project progress")
+        if not projects:
+            st.info("Create your first project to begin.")
+        for p in projects:
+            with st.container(border=True):
+                a,b=st.columns([3,1])
+                a.markdown(f"**{p['name']}**")
+                b.caption(p["status"])
+                st.caption(f"{p['client']} · {p['category']}")
+                st.progress(p["progress"]/100,text=f"{p['progress']}% complete")
+                if st.button("Open project",key=f"overview_{p['id']}"):
+                    go("Projects",selected_project=p["id"],project_form=False)
+    with right:
+        st.subheader("Upcoming work")
+        if tasks:
+            table(tasks[:7])
+        else:
+            st.info("No upcoming tasks.")
+    if admin:
+        st.subheader("Recent documents")
+        if docs:
+            table(doc_rows(sorted(docs,key=lambda d:M.latest(d)["createdAt"],reverse=True)[:8]))
+        else:
+            st.info("No quotes, contracts or invoices created yet.")
+
+
+def project_editor(old=None):
+    p=old or {"name":"","client":"","address":"","email":"","phone":"","category":"Landscaping",
+              "start":M.today(),"end":M.today(30),"status":"Planning","progress":0,"team":"","description":"","tasks":[],"files":[]}
+    with st.form("project_edit_"+(p.get("id","new"))):
+        st.subheader("Edit project" if old else "New project")
+        a,b=st.columns(2)
+        name=a.text_input("Project name",p["name"]);customer=b.text_input("Client name",p["client"])
+        address=a.text_input("Project address",p["address"]);category=b.selectbox("Category",M.CATEGORIES,index=M.CATEGORIES.index(p["category"]))
+        email=a.text_input("Email",p["email"]);phone=b.text_input("Phone",p["phone"])
+        start=a.date_input("Start date",date_value(p["start"]));end=b.date_input("Target completion",date_value(p["end"]))
+        status=a.selectbox("Status",M.PROJECT_STATUSES,index=M.PROJECT_STATUSES.index(p["status"]));progress=b.number_input("Progress (%)",0,100,int(p["progress"]))
+        team=st.text_input("Assigned team",p.get("team",""));desc=st.text_area("Scope / description",p.get("description",""))
+        submitted=st.form_submit_button("Save project" if old else "Create project",type="primary")
+    if submitted:
+        def mutate(s):
+            if not name.strip() or not customer.strip() or end<start:
+                raise ValueError("Enter project and client names, and a valid date range.")
+            value={**p,"id":p.get("id",M.uid()),"name":name.strip(),"client":customer.strip(),"address":address,"category":category,
+                   "email":email,"phone":phone,"start":start.isoformat(),"end":end.isoformat(),"status":status,
+                   "progress":100 if status=="Completed" else int(progress),"team":team,"description":desc}
+            if old:
+                s["projects"]=[value if x["id"]==value["id"] else x for x in s["projects"]]
+            else:s["projects"].insert(0,value)
+            M.event(s,("Updated " if old else "Created ")+name)
+            return value["id"]
+        ok,pid=write(mutate,"Project saved.")
+        if ok:go("Projects",selected_project=pid,project_form=False)
+
+
+def task_editor(p, old=None):
+    t=old or {"name":"","start":M.today(),"end":M.today(1),"assignee":"","status":"Planned"}
+    with st.form("task_"+p["id"]+"_"+t.get("id","new")):
+        name=st.text_input("Task name",t["name"])
+        a,b=st.columns(2)
+        start=a.date_input("Start",date_value(t["start"]));end=b.date_input("Finish",date_value(t["end"]))
+        who=a.text_input("Assigned to",t.get("assignee",""));status=b.selectbox("Task status",M.TASK_STATUSES,index=M.TASK_STATUSES.index(t["status"]))
+        submitted=st.form_submit_button("Save task",type="primary")
+    if submitted:
+        def mutate(s):
+            if not name.strip() or end<start:raise ValueError("Enter a task name and valid dates.")
+            target=M.project_by_id(s,p["id"])
+            value={**t,"id":t.get("id",M.uid()),"name":name,"start":start.isoformat(),"end":end.isoformat(),"assignee":who,"status":status}
+            if old:target["tasks"]=[value if x["id"]==value["id"] else x for x in target["tasks"]]
+            else:target["tasks"].append(value)
+            M.event(s,"Scheduled "+name)
+        success_rerun(write(mutate,"Task saved.")[0])
+
+
+def project_files(p):
+    if admin:
+        with st.expander("Upload photo or design",expanded=not bool(p["files"])):
+            with st.form("file_"+p["id"],clear_on_submit=True):
+                upload=st.file_uploader("Photo / PDF (max 3 MB)",type=["jpg","jpeg","png","webp","pdf"])
+                category=st.selectbox("File category",["Progress photo","Design drawing","Site plan","Other"])
+                shared=st.checkbox("Share with client")
+                submit=st.form_submit_button("Upload file",type="primary")
+            if submit:
+                if upload:
+                    success_rerun(write(lambda s:M.add_file(s,p["id"],upload.name,upload.type,upload.getvalue(),category,shared),"File uploaded.")[0])
+                else:st.error("Choose a file.")
+    if not p["files"]:
+        st.info("No project photos or designs yet.")
+        return
+    columns=st.columns(3)
+    for j,f in enumerate(p["files"]):
+        with columns[j%3],st.container(border=True):
+            file_bytes=base64.b64decode(f["content"])
+            if f["mime"].startswith("image/"):
+                st.image(file_bytes,width="stretch")
+            else:st.caption("PDF document")
+            st.write(f"**{f['name']}**")
+            st.caption(f"{f['category']} · {f['date']} · {'Shared' if f['shared'] else 'Team only'}")
+            st.download_button("Download",file_bytes,file_name=f["name"],mime=f["mime"],key="filedl_"+f["id"])
+            if admin:
+                a,b=st.columns(2)
+                if a.button("Unshare" if f["shared"] else "Share",key="fileshare_"+f["id"]):
+                    def toggle(s):next(x for x in M.project_by_id(s,p["id"])["files"] if x["id"]==f["id"])["shared"]=not f["shared"]
+                    success_rerun(write(toggle,"File visibility updated.")[0])
+                if b.button("Remove",key="fileremove_"+f["id"]):
+                    SS["confirm_remove_file"]=f["id"]
+                if SS.get("confirm_remove_file")==f["id"]:
+                    st.warning("Remove this file from the project?")
+                    if st.button("Confirm removal",key="fileconfirm_"+f["id"]):
+                        def remove(s):
+                            project=M.project_by_id(s,p["id"])
+                            project["files"]=[x for x in project["files"] if x["id"]!=f["id"]]
+                        SS.pop("confirm_remove_file",None)
+                        success_rerun(write(remove,"File removed.")[0])
+
+
+def projects_page():
+    header("Your projects" if client else "Projects","Project progress, scheduled work, drawings and site photos.")
+    if client:st.info("Client access is limited to assigned active projects and shared files. Access ends at completion.")
+    if admin:
+        if st.button("＋ New project",type="primary"):
+            SS["project_form"]=True
+        if SS.get("project_form"):
+            project_editor()
+            if st.button("Cancel new project"):
+                SS["project_form"]=False;st.rerun()
+            return
+    if not data["projects"]:
+        st.info("No active projects available." if client else "Create your first project.")
+        return
+    options=[p["id"] for p in data["projects"]]
+    select=SS.get("selected_project")
+    if select not in options:select=options[0]
+    search=st.text_input("Search projects",placeholder="Project or client",key="project_search") if not client else ""
+    matching=[p for p in data["projects"] if search.lower() in (p["name"]+" "+p["client"]+" "+p["category"]).lower()]
+    if not matching:
+        st.info("No matching projects.");return
+    cards=st.columns(min(3,len(matching)))
+    for j,p in enumerate(matching):
+        with cards[j%len(cards)],st.container(border=True):
+            st.markdown(f"**{p['name']}**")
+            st.caption(f"{p['client']} · {p['category']}")
+            st.progress(p["progress"]/100,text=f"{p['status']} · {p['progress']}%")
+            st.caption("Completion: "+pretty_date(p["end"]))
+            if st.button("View project",key="card_"+p["id"],width="stretch"):
+                go("Projects",selected_project=p["id"],project_form=False)
+    options=[p["id"] for p in matching]
+    select=select if select in options else options[0]
+    pid=st.selectbox("Selected project",options,index=options.index(select),format_func=lambda x:M.project_by_id(data,x)["name"],key="project_picker_"+str(SS.get("nav_epoch",0)))
+    SS["selected_project"]=pid
+    p=M.project_by_id(data,pid)
+    st.divider();st.subheader(p["name"]);st.caption(p["status"]+" · "+p["address"])
+    tabs=st.tabs(["Overview","Schedule","Photos & designs"]+(["Documents"] if admin or client else []))
+    with tabs[0]:
+        a,b=st.columns([1.5,1])
+        a.write(p["description"] or "No description entered.")
+        a.progress(p["progress"]/100,text=f"Project progress · {p['progress']}%")
+        b.write("**Client:** "+p["client"]);b.write("**Start:** "+pretty_date(p["start"]));b.write("**Completion:** "+pretty_date(p["end"]))
+        if not client:b.write("**Team:** "+(p["team"] or "Unassigned"))
+        if admin:
+            with st.expander("Edit project details"):
+                project_editor(p)
+    with tabs[1]:
+        if p["tasks"]:table([{k:v for k,v in row.items() if k!="Project"} for row in all_tasks([p])])
+        else:st.info("No scheduled work yet.")
+        if admin:
+            with st.expander("Add task"):
+                task_editor(p)
+            if p["tasks"]:
+                with st.expander("Edit scheduled task"):
+                    tid=st.selectbox("Task",[t["id"] for t in p["tasks"]],format_func=lambda x:next(t["name"] for t in p["tasks"] if t["id"]==x))
+                    task_editor(p,next(t for t in p["tasks"] if t["id"]==tid))
+    with tabs[2]:
+        project_files(p)
+    if admin or client:
+        with tabs[3]:
+            docs=[d for d in data["docs"] if d["projectId"]==p["id"]]
+            if admin and st.button("＋ New quote for this project",key="pq_"+pid,type="primary"):
+                new_quote(pid)
+            if docs:
+                table(doc_rows(docs))
+                doc_id=st.selectbox("Open document",[d["id"] for d in docs],format_func=lambda x:M.doc_by_id(data,x)["number"]+" · "+M.doc_by_id(data,x)["type"],key="project_doc_"+pid)
+                if client:
+                    document=M.doc_by_id(data,doc_id)
+                    render_document(document,read_only=True,widget_prefix="client_"+pid)
+                elif st.button("Open selected document",key="opendoc_"+pid):
+                    open_doc(doc_id)
+            else:st.info("No available documents.")
+
+
+def schedule_page():
+    header("Schedule","Coordinate project tasks and upcoming work.")
+    rows=all_tasks(data["projects"])
+    if not rows:
+        st.info("No scheduled work available.");return
+    choices=["All projects"]+[p["name"] for p in data["projects"]]
+    choice=st.selectbox("Project",choices)
+    if choice!="All projects":rows=[r for r in rows if r["Project"]==choice]
+    c1,c2=st.columns(2)
+    first=c1.date_input("Week beginning",date.today()-timedelta(days=date.today().weekday()))
+    last=first+timedelta(days=6)
+    c2.metric("Tasks this week",sum(r["Start"]<=last.isoformat() and r["Finish"]>=first.isoformat() for r in rows))
+    daycols=st.columns(7)
+    for j,c in enumerate(daycols):
+        day=first+timedelta(days=j)
+        with c,st.container(border=True):
+            st.caption(day.strftime("%a %d %b"))
+            for task in rows:
+                if task["Start"]<=day.isoformat()<=task["Finish"]:
+                    st.markdown("**"+task["Task"]+"**")
+                    st.caption(task["Project"])
+    st.subheader("All scheduled work")
+    table(rows)
+    if admin:st.caption("Edit task dates and assignments from Projects → Schedule.")
+
+
+# The document editor recreates the blue-table quotation structure and updates the totals/preview live.
+def blue_label(label):
+    st.markdown(f'<div class="sw-edit-header">{label}</div>',unsafe_allow_html=True)
+
+
+def doc_editor(editing):
+    doc=M.doc_by_id(raw_state,editing.get("id")) if editing.get("id") else None
+    kind=doc["type"] if doc else "Quote"
+    if not raw_state["projects"]:
+        st.warning("Create a project before creating a quotation.")
+        if st.button("Create project"):go("Projects",project_form=True)
+        return
+    header("New revision" if doc else "New quotation","Fill in the reference-style document. Totals and the printable preview update as you edit.")
+    if st.button("Back to documents"):
+        go(page,editing=None)
+    pids=[p["id"] for p in raw_state["projects"]]
+    pid=(doc["projectId"] if doc else editing.get("project")) or pids[0]
+    if pid not in pids:pid=pids[0]
+    nonce=SS.get("editor_nonce","editor")
+    if not doc:
+        pid=st.selectbox("Linked project",pids,index=pids.index(pid),format_func=lambda x:M.project_by_id(raw_state,x)["name"],key="ed_project_"+nonce)
+    project=M.project_by_id(raw_state,pid)
+    base=copy.deepcopy(M.latest(doc)) if doc else M.version_for(project,raw_state["company"])
+    tag=f"ed_{nonce}_{pid}_{doc['id'] if doc else 'new'}"
+    rev=len(doc["versions"])+1 if doc else 1
+    virtual=copy.deepcopy(doc) if doc else {"type":"Quote","number":"Assigned on save","versions":[base],"payments":[],"status":"Draft"}
+    virtual["currentRevision"]=rev
+    with st.container(border=True):
+        a,b=st.columns([1.15,1])
+        a.markdown("**"+raw_state["company"]["name"]+"**")
+        b.markdown("### "+TITLE[kind])
+        blue_label("Document Details")
+        a,b,c=st.columns(3)
+        a.text_input("Document No.",virtual["number"],disabled=True,key=tag+"_number")
+        b.text_input("Revision",f"R{rev:02d}",disabled=True,key=tag+"_rev")
+        completion=c.date_input("Completion",date_value(base["completion"]),key=tag+"_completion")
+        blue_label("RECIPIENT")
+        a,b=st.columns(2)
+        customer=a.text_input("Client name",base["client"],key=tag+"_client")
+        address=b.text_input("Address",base["address"],key=tag+"_address")
+        phone=a.text_input("Phone",base["phone"],key=tag+"_phone")
+        email=b.text_input("Email",base["email"],key=tag+"_email")
+        title=a.text_input("Project title",base["title"],key=tag+"_title")
+        issued=b.date_input("Document date",date_value(base["date"]),key=tag+"_date")
+        due=st.date_input("Payment due",date_value(base.get("due")),key=tag+"_due").isoformat() if kind=="Invoice" else ""
+        label_columns=st.columns([5,1.25,1.7,1.8,.7])
+        for col,label in zip(label_columns,["Descriptions","Qty","Price","Total",""]):
+            with col:blue_label(label or " ")
+        rows_key=tag+"_rows"
+        if rows_key not in SS:
+            SS[rows_key]=[{"id":M.uid(),**x} for x in base["items"]]
+        items=[]
+        for ix,row in enumerate(SS[rows_key]):
+            c1,c2,c3,c4,c5=st.columns([5,1.25,1.7,1.8,.7],vertical_alignment="center")
+            rid=row["id"]
+            desc=c1.text_area(f"Description {ix+1}",row["desc"],height=76,key=tag+"desc"+rid,label_visibility="collapsed",placeholder="Description of work")
+            qty=c2.number_input(f"Quantity {ix+1}",min_value=0.01,value=max(0.01,float(row["qty"])),step=1.0,format="%.2f",key=tag+"qty"+rid,label_visibility="collapsed")
+            price=c3.number_input(f"Price {ix+1}",min_value=0.0,value=float(row["price"]),step=50.0,format="%.2f",key=tag+"price"+rid,label_visibility="collapsed")
+            c4.markdown("**"+M.money(M.decimal(qty)*M.decimal(price))+"**")
+            if c5.button("×",key=tag+"remove"+rid,help="Remove this item",disabled=len(SS[rows_key])==1):
+                SS[rows_key]=[x for x in SS[rows_key] if x["id"]!=rid];st.rerun()
+            items.append({"desc":desc,"qty":float(qty),"price":float(price)})
+        if st.button("＋ Add line item",key=tag+"_add"):
+            SS[rows_key].append({"id":M.uid(),"desc":"","qty":1.0,"price":0.0});st.rerun()
+        left,right=st.columns([1.15,1])
+        with left:
+            blue_label("Note to Client")
+            notes=st.text_area("Notes",base.get("notes",""),height=128,key=tag+"_notes",label_visibility="collapsed")
+        with right:
+            blue_label("Totals")
+            discount=st.number_input("Discount (CAD)",min_value=0.0,value=float(base.get("discount",0)),step=25.0,key=tag+"_discount")
+            tax=st.number_input("HST (%)",min_value=0.0,max_value=100.0,value=float(base.get("tax",13)),step=0.5,key=tag+"_tax")
+            if items:
+                totals=M.calc({"items":items,"discount":discount,"tax":tax})
+                a,b=st.columns(2);a.metric("Subtotal",M.money(totals["subtotal"]));b.metric("HST",M.money(totals["hst"]))
+                st.metric("Total CAD",M.money(totals["total"]))
+        a,b=st.columns(2)
+        with a:
+            blue_label("Company Details")
+            c=raw_state["company"]
+            st.write(c["name"]);st.caption(f"HST: {c['hst'] or 'Not entered'} · {c['phone']}");st.caption(c["email"])
+        with b:
+            blue_label("Payment Details")
+            payment=st.text_input("Payment type",base.get("payment",c["payment"]),key=tag+"_payment")
+            deposit=st.number_input("Deposit terms (CAD)",min_value=0.0,value=float(base.get("deposit",0)),step=100.0,key=tag+"_deposit")
+        reason=st.text_input("Revision reason",key=tag+"_reason",placeholder="Reason for changing scope or price") if doc else "Initial issue"
+    v={"title":title,"client":customer,"address":address,"phone":phone,"email":email,"date":issued.isoformat(),"completion":completion.isoformat(),
+       "due":due,"items":items,"discount":float(discount),"tax":float(tax),"deposit":float(deposit),"notes":notes,"payment":payment,
+       "company":copy.deepcopy(raw_state["company"]),"reason":reason,"createdAt":M.timestamp()}
+    # The live preview is a separate, printable document made from the current widget values.
+    with st.expander("Live quotation / document preview",expanded=True):
+        preview_doc=copy.deepcopy(virtual);preview_doc["versions"]=[v]
+        st.markdown(html_preview(preview_doc,v,rev),unsafe_allow_html=True)
+    a,b=st.columns([1,2])
+    if a.button("Save new revision" if doc else "Create quote",type="primary",key=tag+"_save"):
+        if doc:
+            ok,_=write(lambda s:M.revise(s,doc["id"],v,reason),"Revision saved.")
+            if ok:go(page,editing=None,selected_doc=doc["id"])
+        else:
+            ok,new_id=write(lambda s:M.create_quote(s,pid,v),"Quotation created.")
+            if ok:go("Quotes",editing=None,selected_doc=new_id)
+    b.caption("Saving a revision preserves every prior version. Converted documents remain linked to their source revision.")
+
+
+def render_document(doc, read_only=False, widget_prefix=""):
+    scope=widget_prefix or doc["id"]
+    revisions=list(range(1,len(doc["versions"])+1))
+    if read_only:
+        rev=len(doc["versions"]);visible_rev=doc.get("currentRevision",rev)
+    else:
+        rev=st.selectbox("Document revision",revisions,index=len(revisions)-1,
+                         format_func=lambda n:f"R{n:02d} · {doc['versions'][n-1].get('reason','Revision')}",
+                         key=f"revision_{scope}_{len(revisions)}")
+        visible_rev=rev
+    v=doc["versions"][rev-1]
+    current=rev==len(doc["versions"])
+    if not current:st.warning("Archived revision — the current document status and payments refer to the latest revision.")
+    left,right=st.columns([1.95,1],vertical_alignment="top")
+    with left:
+        st.markdown(html_preview(doc,v,visible_rev),unsafe_allow_html=True)
+        try:
+            pdf=pdf_bytes(doc,v,visible_rev)
+            st.download_button("Download formatted PDF",pdf,file_name=f"{doc['number']}_R{visible_rev:02d}.pdf",mime="application/pdf",key=f"pdf_{scope}_{visible_rev}",width="stretch")
+        except Exception:
+            st.error("PDF rendering failed. Check the document content and retry.")
+    with right:
+        with st.container(border=True):
+            st.subheader("Document workflow")
+            st.write(f"**{doc['number']}** · {M.doc_status(doc)}")
+            st.metric("Document total",M.money(M.calc(v)["total"]))
+            if doc.get("sourceNumber"):st.caption(f"Source: {doc['sourceNumber']} · R{doc['sourceRevision']:02d}")
+            if admin and not read_only and current:
+                if st.button("New revision",key="edit_"+scope,width="stretch"):
+                    go(page,editing={"id":doc["id"],"kind":doc["type"]},editor_nonce=M.uid())
+                next_status=M.TRANSITIONS[doc["type"]].get(doc["status"])
+                if next_status:
+                    confirm=st.checkbox(f"I confirm the document has been {next_status.lower()} externally.",key="confirm_"+scope+next_status)
+                    if st.button("Record "+next_status.lower()+" status",type="primary",disabled=not confirm,key="status_"+scope):
+                        success_rerun(write(lambda s:M.transition(s,doc["id"],next_status),"Status updated.")[0])
+                    st.caption("This records status only; it does not send email or sign an agreement.")
+                linked=next((d for d in data["docs"] if d.get("sourceId")==doc["id"]),None)
+                if linked:
+                    if st.button("Open "+linked["type"].lower(),key="linked_"+scope,width="stretch"):
+                        open_doc(linked["id"])
+                elif (doc["type"],doc["status"]) in {("Quote","Accepted"),("Contract","Signed")}:
+                    next_type="contract" if doc["type"]=="Quote" else "invoice"
+                    if st.button("Create "+next_type,type="primary",key="convert_"+scope,width="stretch"):
+                        ok,new_id=write(lambda s:M.convert(s,doc["id"]),f"{next_type.title()} created.")
+                        if ok:go("Contracts" if next_type=="contract" else "Invoices",selected_doc=new_id,editing=None)
+        if doc["type"]=="Invoice":
+            with st.container(border=True):
+                st.subheader("Payments")
+                c1,c2=st.columns(2)
+                c1.metric("Received",M.money(M.paid(doc)));c2.metric("Balance",M.money(M.balance(doc)))
+                if doc["payments"]:
+                    table([{"Date":p["date"],"Method":p["method"],"Amount":M.money(p["amount"])} for p in doc["payments"]])
+                if admin and not read_only and current and doc["status"]=="Issued" and M.balance(doc)>0:
+                    with st.form("payment_"+scope,clear_on_submit=True):
+                        amount=st.number_input("Payment amount (CAD)",min_value=.01,max_value=float(M.balance(doc)),value=float(M.balance(doc)),step=.01)
+                        paid_on=st.date_input("Date received",date.today())
+                        method=st.selectbox("Payment method",M.PAYMENT_METHODS)
+                        ref=st.text_input("Reference / note")
+                        submit=st.form_submit_button("Record payment",type="primary")
+                    if submit:success_rerun(write(lambda s:M.record_payment(s,doc["id"],amount,paid_on.isoformat(),method,ref),"Payment recorded.")[0])
+        if admin and not read_only:
+            with st.container(border=True):
+                st.subheader("Revision history")
+                for ix,x in reversed(list(enumerate(doc["versions"],1))):
+                    st.markdown(f"**R{ix:02d}** · {x.get('reason','Revision')}")
+                    states=[y["status"] for y in doc.get("statusHistory",[]) if y["revision"]==ix]
+                    st.caption(f"{x.get('createdAt','')[:10]} · {M.money(M.calc(x)['total'])}"+(" · "+states[-1] if states else ""))
+
+
+def docs_page(kind):
+    editing=SS.get("editing")
+    if editing and editing.get("kind")==kind:
+        doc_editor(editing);return
+    label={"Quote":"Quotes","Contract":"Contracts","Invoice":"Invoices"}[kind]
+    header(label,{"Quote":"Create, revise and approve estimates.","Contract":"Agreements converted from accepted quotes.","Invoice":"Issued invoices, payments and outstanding balances."}[kind])
+    docs=[d for d in data["docs"] if d["type"]==kind]
+    cols=st.columns(4)
+    cols[0].metric("Documents",len(docs));cols[1].metric("Total value",M.money(sum(M.calc(M.latest(d))["total"] for d in docs)))
+    if kind=="Invoice":
+        cols[2].metric("Payments",M.money(sum(M.paid(d) for d in docs)))
+        cols[3].metric("Outstanding",M.money(sum(M.balance(d) for d in docs if d["status"]=="Issued")))
+    else:
+        cols[2].metric("Drafts",sum(d["status"]=="Draft" for d in docs));cols[3].metric("Accepted" if kind=="Quote" else "Signed",sum(d["status"]==("Accepted" if kind=="Quote" else "Signed") for d in docs))
+    if kind=="Quote":
+        if st.button("＋ New quote",type="primary"):new_quote()
+    else:
+        if st.button("View "+("quotes" if kind=="Contract" else "contracts")):go("Quotes" if kind=="Contract" else "Contracts",editing=None)
+    if not docs:
+        st.info("No documents yet.");return
+    a,b=st.columns(2)
+    search=a.text_input("Search documents",key="docsearch_"+kind,placeholder="Number, client or project")
+    statuses=["All"]+sorted({M.doc_status(d) for d in docs})
+    status=b.selectbox("Status",statuses,key="docstatus_"+kind)
+    shown=[d for d in docs if search.lower() in (d["number"]+" "+M.latest(d)["client"]+" "+M.latest(d)["title"]).lower() and (status=="All" or M.doc_status(d)==status)]
+    if not shown:
+        st.info("No matching documents.");return
+    table(doc_rows(shown))
+    ids=[d["id"] for d in shown];sel=SS.get("selected_doc")
+    if sel not in ids:sel=ids[0]
+    doc_id=st.selectbox("Open document",ids,index=ids.index(sel),format_func=lambda x:M.doc_by_id(data,x)["number"]+" · "+M.latest(M.doc_by_id(data,x))["client"],key=f"doc_picker_{kind}_{SS.get('nav_epoch',0)}")
+    SS["selected_doc"]=doc_id
+    document=M.doc_by_id(data,doc_id)
+    st.divider();st.subheader(document["number"]+" · "+document["type"])
+    render_document(document)
+
+
+def payments_page():
+    header("Payments","Monitor invoice balances and all recorded payments.")
+    invoices=[d for d in data["docs"] if d["type"]=="Invoice"]
+    issued=[d for d in invoices if d["status"]=="Issued"]
+    metrics=st.columns(4)
+    metrics[0].metric("Invoiced",M.money(sum(M.calc(M.latest(d))["total"] for d in issued)))
+    metrics[1].metric("Received",M.money(sum(M.paid(d) for d in invoices)))
+    metrics[2].metric("Outstanding",M.money(sum(M.balance(d) for d in issued)))
+    metrics[3].metric("Overdue",M.money(sum(M.balance(d) for d in issued if M.doc_status(d)=="Overdue")))
+    ledger=[]
+    for d in invoices:
+        for p in d["payments"]:
+            ledger.append({"Date":p["date"],"Invoice":d["number"],"Client":M.latest(d)["client"],"Method":p["method"],"Reference":p["reference"],"Amount":M.money(p["amount"])})
+    st.subheader("Payment ledger")
+    if ledger:table(sorted(ledger,key=lambda x:x["Date"],reverse=True))
+    else:st.info("No payments recorded yet.")
+    if st.button("Open invoices"):go("Invoices",editing=None)
+
+
+def settings_page():
+    header("Company settings","Update the business and payment details used in new document revisions.")
+    c=raw_state["company"]
+    with st.form("company"):
+        a,b=st.columns(2)
+        name=a.text_input("Company name",c["name"]);phone=b.text_input("Phone",c["phone"])
+        email=a.text_input("Email",c["email"]);hst=b.text_input("HST registration number",c["hst"])
+        address=st.text_input("Company address",c["address"]);payment=st.text_input("Payment methods",c["payment"])
+        submit=st.form_submit_button("Save company details",type="primary")
+    if submit:
+        def update(s):
+            if not name.strip():raise ValueError("Company name is required.")
+            s["company"]={"name":name,"phone":phone,"email":email,"hst":hst,"address":address,"payment":payment}
+        success_rerun(write(update,"Company details saved.")[0])
+    st.subheader("Workspace backup")
+    backup=copy.deepcopy(raw_state);backup.pop("users",None)
+    st.download_button("Export records (JSON)",json.dumps(backup,indent=2),file_name=f"stoneway-backup-{M.today()}.json",mime="application/json")
+    if not SHARED:
+        st.warning("Demo data is per browser session. This is NOT live shared storage or real account authentication.")
+        if st.button("Reset sample data"):
+            SS["ask_reset"]=True
+        if SS.get("ask_reset") and st.button("Confirm reset demo"):
+            SS["demo_workspace"]=M.seed();SS.pop("ask_reset",None);go("Overview")
+        return
+    st.subheader("Employee and client access")
+    st.caption("Accounts are managed here. Share credentials securely; the application does not send an invitation email.")
+    table([{"Name":u["name"],"Email":u["email"],"Role":u["role"],"Active":u["active"],"Projects":", ".join(M.project_by_id(raw_state,p)["name"] for p in u["projectIds"] if M.project_by_id(raw_state,p))} for u in raw_state["users"]])
+    with st.expander("Create employee or client account"):
+        with st.form("new_user",clear_on_submit=True):
+            name=st.text_input("Account name");email=st.text_input("Account email");password=st.text_input("Temporary password (12+ characters)",type="password")
+            new_role=st.selectbox("Role",["employee","client"])
+            project_ids=st.multiselect("Projects (client accounts only)",[p["id"] for p in raw_state["projects"] if M.active(p)],format_func=lambda x:M.project_by_id(raw_state,x)["name"])
+            submit=st.form_submit_button("Create account",type="primary")
+        if submit:
+            success_rerun(write(lambda s:M.add_user(s,name,email,password,new_role,project_ids if new_role=="client" else []),"Account created.")[0])
+    others=[u for u in raw_state["users"] if u["role"]!="admin" and u["active"]]
+    if others:
+        with st.expander("Disable account / revoke access"):
+            who=st.selectbox("Account",[u["id"] for u in others],format_func=lambda x:next(u["email"] for u in others if u["id"]==x))
+            confirm=st.checkbox("Confirm revocation")
+            if st.button("Disable account",disabled=not confirm):
+                def disable(s):next(u for u in s["users"] if u["id"]==who)["active"]=False
+                success_rerun(write(disable,"Account disabled.")[0])
+
+
+# Route
+if page=="Overview":overview()
+elif page=="Projects":projects_page()
+elif page=="Schedule":schedule_page()
+elif page in {"Quotes","Contracts","Invoices"} and admin:docs_page({"Quotes":"Quote","Contracts":"Contract","Invoices":"Invoice"}[page])
+elif page=="Payments" and admin:payments_page()
+elif page=="Company settings" and admin:settings_page()
+else:projects_page()
