@@ -1,4 +1,4 @@
-# Stoneway Operations — Streamlit Edition v1
+# Stoneway Operations — Streamlit Edition v2
 
 A GitHub-ready Python application for project management, employee and client views, and the quote → contract → invoice → payment workflow. The blue table layout follows the supplied Stoneway sample. The green logo is an approximate wordmark; replace with the official standalone artwork before public use.
 
@@ -26,11 +26,15 @@ streamlit run app.py
 
 Open http://localhost:8501.
 
+## Updating from v1 (preserve existing quotes)
+
+Before committing the updated code, if using the demonstration workspace, open **Company settings → Export records (JSON)** and save the backup. A code redeploy can clear Streamlit demo session data. After updating, use **Company settings → Restore a previous demo backup** to restore the v1 export. Restoration replaces the current demo records and retains original quote numbers, contents and revision history. Keep the backup file; do not upload customer records to GitHub. A configured shared database is retained and does not require restoring a demo backup. Existing contracts without terms are not silently rewritten: create a new revision to add clauses.
+
 ## Workflow
 
 - **Projects:** Create and edit projects, client contact, project schedule, team assignment, progress and completion. Upload pictures and PDF designs; mark individual files shared with the client.
 - **Quote:** Select a project, fill the formatted quotation editor. Line items, discount, HST and totals update automatically; review the live preview. Save the quote as Draft and download the formatted PDF. Record sent and accepted statuses after they actually occur.
-- **Contract:** Convert an accepted quote to a uniquely numbered contract. The original quote and source revision remain linked and unchanged. Record signed status only after receiving the actual signed agreement.
+- **Contract:** In Quotes, select the accepted quotation and press **Create contract**, or use **Contracts → New contract from accepted quote**. Review the source quote number/revision and exact accepted pricing. Enter start date, authorized signatories and edit the standard terms/special conditions. Press **Create contract agreement** to allocate a new contract number and create a draft. The PDF preserves the blue-table pricing layout on page one and adds a linked terms-and-conditions page, including client/company signature and date boxes. Additional lengthy clauses may flow to later pages. Company settings → Standard contract terms controls defaults for future contracts only. Every contract revision retains its own clause snapshot. Record Signed only after both parties actually sign the agreement outside the app; electronic signatures are not collected.
 - **Invoice:** Convert the signed contract into a draft invoice, then review and mark issued. Record actual deposits/partial payments manually, with date, method and reference. The outstanding balance updates automatically.
 - **Revision history:** A new revision requires a reason, keeps the prior document snapshots and returns the current document to Draft. Existing downstream records remain linked to the original source revision; they are not silently rewritten.
 - **Payment ledger:** Track unpaid, partially paid, paid and overdue invoices. Deposits entered on quote/contract are payment terms, not money received. Record actual receipts against invoices.
@@ -54,6 +58,10 @@ DATABASE_URL = "postgresql://USER:PASSWORD@HOST:5432/DATABASE?sslmode=require"
 ```
 
 On local machines, omit DATABASE_URL to create `data/stoneway.sqlite3`. Real shared mode starts with a blank workspace by default. The bootstrap admin password is used only on initial database creation and is hashed. Set a strong unique password (at least 12 characters). After setup, use Company settings → Employee and client access to create accounts and assign clients to projects; disable accounts to revoke subsequent reads. Users can use the sidebar refresh button to view updates saved by another user. The application writes workspace state transactionally with revision checks. Passwords and database credentials must never be placed in GitHub. Export business records for backup in Company settings; that JSON omits password hashes.
+
+## Contract template review
+
+The editable terms are sample business clauses, not an Ontario-compliant legal agreement. Confirm your actual scope, material responsibilities, deposit/milestone schedule, warranty terms, permits, contractor address, required consumer notices and cancellation provisions before use. Some consumer agreements need prescribed information and mandatory cancellation disclosures based on where/how they were formed. The sample assumes the remaining balance is due at completion, subject to applicable law and other special conditions; edit if your company uses milestone billing. Consult a local lawyer before using the template with real clients. Ontario's official home renovation [consumer guidance](https://www.ontario.ca/page/your-rights-when-starting-home-renovations-or-repairs) and [business guidance](https://www.ontario.ca/page/guide-home-renovation-and-roofing-businesses) describe relevant requirements.
 
 ## Important production limitations
 

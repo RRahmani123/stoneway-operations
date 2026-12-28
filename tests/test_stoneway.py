@@ -1,4 +1,5 @@
 import copy
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -47,6 +48,54 @@ class StonewayTests(unittest.TestCase):
         i=m.doc_by_id(self.s,m.convert(self.s,c["id"]))
         self.assertEqual(i["type"],"Invoice")
         with self.assertRaises(ValueError):m.record_payment(self.s,i["id"],1,m.today(),"Cash","")
+
+    def test_custom_contract_preserves_quote_and_terms(self):
+        q=next(d for d in self.s["docs"] if d["status"]=="Sent")
+        m.transition(self.s,q["id"],"Accepted")
+        original=copy.deepcopy(q)
+        details=m.default_contract_details(self.s,m.latest(q),q["projectId"])
+        details["companySignatory"]="Authorized Representative"
+        details["specialConditions"]="Example: warranty terms to be confirmed in writing."
+        details["terms"][0]["body"]="Custom project scope conditions."
+        with self.assertRaises(ValueError):
+            m.convert(self.s,q["id"],details,expected_revision=99)
+        cid=m.convert(self.s,q["id"],details,expected_revision=len(q["versions"]))
+        c=m.doc_by_id(self.s,cid)
+        self.assertEqual(q,original)
+        self.assertEqual(c["quoteNumber"],q["number"])
+        self.assertNotEqual(c["number"],q["number"])
+        self.assertEqual(m.latest(c)["items"],m.latest(q)["items"])
+        self.assertEqual(m.calc(m.latest(c)),m.calc(m.latest(q)))
+        self.assertEqual(c["sourceRevision"],len(q["versions"]))
+        self.assertEqual(m.latest(c)["contractDetails"]["terms"][0]["body"],"Custom project scope conditions.")
+        self.s["contractTemplate"][0]["body"]="Changed template for future agreements."
+        self.assertEqual(m.latest(c)["contractDetails"]["terms"][0]["body"],"Custom project scope conditions.")
+        html=html_preview(c,m.latest(c),1)
+        for expected in ("Terms and Conditions",q["number"],c["number"],"Authorized Representative","CLIENT","COMPANY","Signature","Custom project scope conditions."):
+            self.assertIn(expected,html)
+        self.assertTrue(pdf_bytes(c,m.latest(c),1).startswith(b"%PDF"))
+        prev=copy.deepcopy(m.latest(c))
+        updated=copy.deepcopy(prev);updated["contractDetails"]["terms"][0]["body"]="Revised scope condition."
+        m.revise(self.s,cid,updated,"Clarify contract clause")
+        self.assertEqual(c["versions"][0],prev)
+        self.assertEqual(c["versions"][1]["contractDetails"]["terms"][0]["body"],"Revised scope condition.")
+        m.transition(self.s,cid,"Signed")
+        invoice=m.doc_by_id(self.s,m.convert(self.s,cid))
+        self.assertNotIn("contractDetails",m.latest(invoice))
+        self.assertEqual(invoice["sourceNumber"],c["number"])
+
+    def test_legacy_backup_preserves_quotes_and_no_silent_contract_changes(self):
+        s=copy.deepcopy(self.s)
+        s.pop("users",None);s.pop("contractTemplate",None)
+        for d in s["docs"]:
+            for v in d["versions"]:
+                v.pop("contractDetails",None)
+        restored=m.restore_demo_backup(json.dumps(s).encode())
+        self.assertEqual(restored["docs"],s["docs"])
+        self.assertEqual(len(restored["contractTemplate"]),9)
+        contract=next(d for d in restored["docs"] if d["type"]=="Contract")
+        self.assertNotIn("contractDetails",m.latest(contract))
+        self.assertIn("legacy revision",html_preview(contract,m.latest(contract),1))
 
     def test_payment_and_overpayment(self):
         with self.assertRaises(ValueError):

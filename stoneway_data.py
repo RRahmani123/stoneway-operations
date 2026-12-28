@@ -24,6 +24,73 @@ FILE_MAX = 3 * 1024 * 1024
 WORKSPACE_MAX = 28 * 1024 * 1024
 
 
+# Editable starting point, not a certified legal agreement or prescribed legal notice.
+DEFAULT_CONTRACT_TERMS = [
+    {"title": "Scope of work and materials", "body": "The accepted quotation and commercial schedule define the work, included materials and exclusions. Work or materials not expressly included are outside the scope unless approved in writing."},
+    {"title": "Contract price and payments", "body": "The commercial page lists the price, taxes and deposit. Received deposits are credited against the price. Unless stated otherwise in the special conditions, the balance is due on completion, subject to applicable statutory holdbacks and approved changes."},
+    {"title": "Changes and additional work", "body": "Changes to scope, materials, price or schedule require written agreement by both parties before proceeding. Additional work must identify its cost and schedule effect."},
+    {"title": "Site access, permits and preparation", "body": "The client will provide reasonable access and identify known limitations. The parties will agree responsibility for permits, approvals, utilities and site preparation before work starts. The contractor will maintain safe working practices and reasonable housekeeping."},
+    {"title": "Existing conditions and delays", "body": "The contractor will notify the client of concealed defects, unsuitable ground, unsafe conditions or other unforeseen circumstances and discuss impacts before proceeding with affected work. Weather, supply and access delays will be communicated promptly."},
+    {"title": "Completion, deficiencies and handover", "body": "The parties will review the completed scope and document outstanding deficiencies. The contractor will address deficiencies for which it is responsible. Final payment and any retention or holdback are subject to the agreement and applicable law."},
+    {"title": "Warranty", "body": "Agree workmanship warranty duration, coverage and exclusions in the special conditions before signing. Applicable manufacturer warranties and non-waivable statutory rights or warranties remain unaffected."},
+    {"title": "Cancellation and termination", "body": "Cancellation, termination, notice and refunds are governed by the agreement and applicable law. Mandatory consumer rights are not waived. Where required, attach the prescribed cancellation notice and disclosures before signing."},
+    {"title": "Resolution of concerns", "body": "The parties will communicate concerns in writing and make reasonable efforts to resolve disputes. Rights or remedies that cannot lawfully be waived remain unaffected."},
+]
+
+
+def contract_template(state):
+    """A copy keeps later template changes from altering prior contracts."""
+    return deepcopy(state.get("contractTemplate") or DEFAULT_CONTRACT_TERMS)
+
+
+def default_contract_details(state, quote_version, project_id):
+    project = project_by_id(state, project_id) or {}
+    start = project.get("start") or today()
+    if quote_version.get("completion") and start > quote_version["completion"]:
+        start = quote_version["completion"]
+    return {
+        "startDate": start,
+        "clientSignatory": quote_version.get("client", ""),
+        "companySignatory": "",
+        "companyTitle": "Authorized representative",
+        "terms": contract_template(state),
+        "specialConditions": "",
+    }
+
+
+def validate_contract_terms(terms):
+    if not isinstance(terms, list) or not terms or len(terms) > 30:
+        raise ValueError("Provide at least one and no more than 30 contract conditions.")
+    for term in terms:
+        if not isinstance(term, dict) or not str(term.get("title", "")).strip() or not str(term.get("body", "")).strip():
+            raise ValueError("Each condition requires a heading and text.")
+        if len(term["title"]) > 140 or len(term["body"]) > 4500:
+            raise ValueError("Keep each clause heading under 140 characters and clause text under 4,500 characters.")
+
+
+def validate_contract_details(details, version):
+    if not isinstance(details, dict):
+        raise ValueError("Add terms and conditions to the contract.")
+    validate_contract_terms(details.get("terms"))
+    try:
+        start = date.fromisoformat(details["startDate"])
+        end = date.fromisoformat(version["completion"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Enter a start date and completion date for the contract.") from exc
+    if start > end:
+        raise ValueError("The planned start date cannot be after completion.")
+    if len(str(details.get("specialConditions", ""))) > 4500:
+        raise ValueError("Keep special conditions under 4,500 characters; add separate clauses if needed.")
+    for name in ("clientSignatory", "companySignatory", "companyTitle"):
+        if len(str(details.get(name, ""))) > 160:
+            raise ValueError("Signature names and roles must be 160 characters or fewer.")
+
+
+def eligible_quotes(state):
+    used = {d.get("sourceId") for d in state["docs"] if d["type"] == "Contract"}
+    return [d for d in state["docs"] if d["type"] == "Quote" and d["status"] == "Accepted" and d["id"] not in used]
+
+
 def uid():
     return uuid4().hex
 
@@ -97,6 +164,7 @@ def blank():
                     "email": "info@stonewaylandscape.ca", "hst": "", "address": "",
                     "payment": "E-transfer / Cash / Cheque"},
         "projects": [], "docs": [], "events": [], "users": [],
+        "contractTemplate": deepcopy(DEFAULT_CONTRACT_TERMS),
     }
 
 
@@ -166,6 +234,8 @@ def revise(state, doc_id, v, reason):
     if not reason.strip():
         raise ValueError("Enter a revision reason.")
     validate_version(v)
+    if doc["type"] == "Contract":
+        validate_contract_details(v.get("contractDetails"), v)
     if cents(paid(doc)) > cents(calc(v)["total"]):
         raise ValueError("A revised total cannot be less than payments already recorded.")
     v = deepcopy(v)
@@ -183,15 +253,19 @@ def transition(state, doc_id, next_status):
     doc = doc_by_id(state, doc_id)
     if not doc or TRANSITIONS[doc["type"]].get(doc["status"]) != next_status:
         raise ValueError("Invalid status transition.")
+    if doc["type"] == "Contract" and next_status == "Signed":
+        validate_contract_details(latest(doc).get("contractDetails"), latest(doc))
     doc["status"] = next_status
     doc["statusHistory"].append({"revision": len(doc["versions"]), "status": next_status, "at": timestamp()})
     event(state, f"{doc['number']} marked {next_status.lower()}")
 
 
-def convert(state, doc_id):
+def convert(state, doc_id, contract_details=None, expected_revision=None):
     source = doc_by_id(state, doc_id)
     if not source or (source["type"], source["status"]) not in {("Quote", "Accepted"), ("Contract", "Signed")}:
         raise ValueError("Source must be accepted or signed before conversion.")
+    if expected_revision is not None and len(source["versions"]) != expected_revision:
+        raise ValueError("The source quote has a new revision. Reopen the current accepted quote.")
     if any(d.get("sourceId") == doc_id for d in state["docs"]):
         raise ValueError("A linked document already exists.")
     kind = "Contract" if source["type"] == "Quote" else "Invoice"
@@ -199,8 +273,12 @@ def convert(state, doc_id):
     v.update(date=today(), createdAt=timestamp(), reason=f"Converted from {source['number']} R{len(source['versions'])}")
     if kind == "Invoice":
         v["due"] = today(30)
+        v.pop("contractDetails", None)  # terms stay with the signed contract; invoices retain its source reference
     else:
         v["due"] = ""
+        details = deepcopy(contract_details) if contract_details is not None else default_contract_details(state, v, source["projectId"])
+        validate_contract_details(details, v)
+        v["contractDetails"] = details
     document = {"id": uid(), "type": kind, "number": next_number(state, kind), "projectId": source["projectId"],
                 "sourceId": source["id"], "sourceNumber": source["number"], "sourceRevision": len(source["versions"]),
                 "quoteNumber": source["number"] if source["type"] == "Quote" else source.get("quoteNumber", ""),
@@ -349,6 +427,79 @@ def encoded_state(state):
     if len(raw.encode()) > WORKSPACE_MAX:
         raise ValueError("Workspace storage limit reached. Back up the database and migrate large files to object storage.")
     return raw
+
+
+
+def restore_demo_backup(content):
+    """Restore a v1/v2 JSON workspace export into demo mode only."""
+    if len(content) > WORKSPACE_MAX:
+        raise ValueError("Backup exceeds the workspace size limit.")
+    try:
+        state = json.loads(content)
+    except (ValueError, UnicodeDecodeError, TypeError) as exc:
+        raise ValueError("Choose a valid Stoneway JSON workspace export.") from exc
+    if not isinstance(state, dict) or state.get("schema") != 1:
+        raise ValueError("Unsupported Stoneway workspace backup.")
+    try:
+        for key in ("projects", "docs", "events"):
+            if not isinstance(state[key], list):
+                raise ValueError("Invalid backup records.")
+        if not isinstance(state["company"], dict) or not isinstance(state["counters"], dict):
+            raise ValueError("Invalid company or number counters.")
+        for key in ("name", "phone", "email", "hst", "address", "payment"):
+            if key not in state["company"] or not isinstance(state["company"][key], str):
+                raise ValueError("Invalid company information.")
+        ids=set()
+        for p in state["projects"]:
+            if not isinstance(p, dict) or not p["id"] or p["id"] in ids or p["status"] not in PROJECT_STATUSES:
+                raise ValueError("Invalid or duplicate project record.")
+            ids.add(p["id"])
+            for key in ("name","client","address","email","phone","category","start","end","team","description"):
+                if not isinstance(p[key],str):raise ValueError("Invalid project data.")
+            if p["category"] not in CATEGORIES or not 0<=int(p["progress"])<=100:
+                raise ValueError("Invalid project progress or category.")
+            date.fromisoformat(p["start"]);date.fromisoformat(p["end"])
+            if not isinstance(p["tasks"],list) or not isinstance(p["files"],list):raise ValueError("Invalid project attachments.")
+            for t in p["tasks"]:
+                if t["status"] not in TASK_STATUSES:raise ValueError("Invalid project task.")
+                for key in ("id","name","start","end","assignee"):
+                    if not isinstance(t[key],str):raise ValueError("Invalid task data.")
+                date.fromisoformat(t["start"]);date.fromisoformat(t["end"])
+            for f in p["files"]:
+                if f["mime"] not in FILE_TYPES or not f["id"] or not isinstance(f.get("shared"),bool):
+                    raise ValueError("Invalid file format.")
+                contents=base64.b64decode(f["content"],validate=True)
+                if not contents or len(contents)>FILE_MAX:
+                    raise ValueError("Invalid file attachment size.")
+                for key in ("name","category","date"):
+                    if not isinstance(f[key],str):raise ValueError("Invalid file data.")
+        docids=set();numbers=set()
+        for d in state["docs"]:
+            if d["id"] in docids or d["number"] in numbers or d["projectId"] not in ids or d["type"] not in DOC_TYPES or not d["versions"]:
+                raise ValueError("Invalid or duplicate commercial record.")
+            docids.add(d["id"]);numbers.add(d["number"])
+            expected={"Quote":{"Draft","Sent","Accepted"},"Contract":{"Draft","Signed"},"Invoice":{"Draft","Issued"}}[d["type"]]
+            if d["status"] not in expected or not isinstance(d["payments"],list):
+                raise ValueError("Invalid document status or payments.")
+            for v in d["versions"]:
+                validate_version(v)
+                if d["type"]=="Contract" and v.get("contractDetails") is not None:
+                    validate_contract_details(v["contractDetails"],v)
+            if paid(d)>calc(latest(d))["total"]:
+                raise ValueError("Payments exceed document total.")
+            if any(cents(x["amount"])<=0 for x in d["payments"]):
+                raise ValueError("Invalid payment amount.")
+            n=int(d["number"].split("-")[-1])
+            state["counters"][d["type"]]=max(int(state["counters"][d["type"]]),n)
+        if "contractTemplate" in state:
+            validate_contract_terms(state["contractTemplate"])
+        else:state["contractTemplate"]=deepcopy(DEFAULT_CONTRACT_TERMS)
+        state["users"]=[]  # exports never contain credentials
+        state["revision"]=int(state.get("revision",0))+1
+        encoded_state(state)
+    except (KeyError, TypeError, AttributeError, IndexError, OverflowError) as exc:
+        raise ValueError("The backup is missing required Stoneway fields.") from exc
+    return state
 
 
 class Store:

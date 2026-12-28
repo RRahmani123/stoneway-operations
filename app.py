@@ -54,8 +54,11 @@ st.markdown("""<style>
 .sw-paper .sw-note{white-space:pre-wrap;min-height:80px;border:1px solid #5d6670;padding:7px;margin-top:3px;font-size:12px}
 .sw-paper .totals th{width:54%}.sw-paper .totals td{text-align:right;white-space:nowrap}.sw-paper .totals tr:last-child td{font-weight:750;background:#e9f3fc}
 .sw-paper-foot{display:grid;grid-template-columns:1fr 1fr;gap:0}.sw-paper .foot th{background:white;color:#19252b;font-weight:500}
+.sw-paper.sw-agreement{margin-top:18px}.sw-agreement-reference{font-size:12px;line-height:1.48;margin:10px 0 13px;padding-bottom:9px;border-bottom:1px solid #d7e1e8;font-weight:600}
+.sw-clause{margin:10px 0}.sw-clause strong,.sw-agreement-accept>strong{color:#226eae;font-size:13px}.sw-clause p,.sw-agreement-accept p{font-size:12.6px;line-height:1.47;margin:3px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.sw-agreement-accept{margin-top:17px}.sw-signature-grid{display:grid;grid-template-columns:1fr 1fr;gap:13px;margin-top:12px}.sw-sign-block{border:1px solid #5d6670;min-width:0}.sw-sign-block .sw-blue-title{border:0}.sw-sign-name{padding:9px 9px;min-height:52px;font-size:12px;overflow-wrap:anywhere}.sw-sign-line,.sw-date-line{border-top:1px solid #5d6670;min-height:42px;padding:25px 9px 5px;font-size:11px;color:#27333b}.sw-date-line{min-height:36px;padding-top:20px}
 .sw-sign{display:grid;grid-template-columns:1fr 1fr;gap:25px;margin-top:35px;font-size:12px}.sw-sign span{border-top:1px solid #5d6670;padding-top:6px}
-@media(max-width:650px){.sw-paper{padding:12px}.sw-paper-heading{font-size:12px}.sw-paper-heading strong{font-size:14px}.sw-paper-top{grid-template-columns:1fr}.sw-wordmark{grid-row:1}.sw-paper-summary,.sw-paper-foot{grid-template-columns:1fr;gap:8px}.sw-paper .sw-doc-table th,.sw-paper .sw-doc-table td{font-size:10px;padding:3px}}
+@media(max-width:650px){.sw-paper{padding:12px}.sw-paper-heading{font-size:12px}.sw-paper-heading strong{font-size:14px}.sw-paper-top{grid-template-columns:1fr}.sw-wordmark{grid-row:1}.sw-paper-summary,.sw-paper-foot,.sw-signature-grid{grid-template-columns:1fr;gap:8px}.sw-paper .sw-doc-table th,.sw-paper .sw-doc-table td{font-size:10px;padding:3px}}
 </style>""", unsafe_allow_html=True)
 
 SS = st.session_state
@@ -485,6 +488,89 @@ def blue_label(label):
     st.markdown(f'<div class="sw-edit-header">{label}</div>',unsafe_allow_html=True)
 
 
+def clause_editor(terms, tag):
+    """Editable, numbered conditions. Widget keys keep edits intact when adding rows."""
+    key=tag+"_clause_rows"
+    if key not in SS:
+        SS[key]=[{"id":M.uid(),**copy.deepcopy(t)} for t in terms]
+    result=[]
+    for ix,row in enumerate(SS[key],1):
+        rid=row["id"]
+        with st.container(border=True):
+            title=st.text_input(f"Clause {ix} heading",row["title"],key=tag+"_ct_"+rid,max_chars=140)
+            body=st.text_area(f"Clause {ix} text",row["body"],height=88,key=tag+"_cb_"+rid,max_chars=4500)
+            if st.button("Remove clause",key=tag+"_remove_"+rid,disabled=len(SS[key])==1):
+                SS[key]=[r for r in SS[key] if r["id"]!=rid];st.rerun()
+            result.append({"title":title.strip(),"body":body.strip()})
+    if st.button("＋ Add condition",key=tag+"_clause_add",disabled=len(SS[key])>=30):
+        SS[key].append({"id":M.uid(),"title":"","body":""});st.rerun()
+    return result
+
+
+def contract_fields(details,tag,version):
+    st.subheader("Contract terms and signatures")
+    st.caption("Edit the sample clauses for this project. Specify the actual warranty, payment schedule, permit responsibilities and any mandatory cancellation disclosures before signing.")
+    a,b=st.columns(2)
+    start=a.date_input("Planned start date",date_value(details.get("startDate")),key=tag+"_start")
+    b.text_input("Target completion",pretty_date(version.get("completion")),disabled=True,key=tag+"_end_display")
+    a,b=st.columns(2)
+    client_name=a.text_input("Client signatory name",details.get("clientSignatory") or version.get("client",""),key=tag+"_client_sign",max_chars=160)
+    rep=b.text_input("Company representative name",details.get("companySignatory",""),key=tag+"_company_sign",max_chars=160,placeholder="Name of authorized signatory")
+    rep_title=b.text_input("Company representative title",details.get("companyTitle","Authorized representative"),key=tag+"_company_title",max_chars=160)
+    a.caption("Both parties sign and date the printed or downloaded agreement; this version does not capture electronic signatures.")
+    with st.expander("Terms and conditions — editable clauses",expanded=False):
+        terms=clause_editor(details.get("terms") or M.DEFAULT_CONTRACT_TERMS,tag)
+    special=st.text_area("Special conditions / project-specific details",details.get("specialConditions",""),height=125,key=tag+"_special",max_chars=4500,
+        placeholder="Add agreed warranty, payment milestones, specific permit duties, required notices, exclusions or other project-specific terms.")
+    return {"startDate":start.isoformat(),"clientSignatory":client_name.strip(),"companySignatory":rep.strip(),"companyTitle":rep_title.strip(),"terms":terms,"specialConditions":special.strip()}
+
+
+def contract_builder(editing):
+    header("Create contract agreement","Convert an accepted quotation into a linked agreement without altering its price, scope or revision history.")
+    if st.button("Back to contracts"):
+        go("Contracts",editing=None)
+    allowed=M.eligible_quotes(raw_state)
+    if not allowed:
+        st.info("No accepted quotations are available. In Quotes, record the client's acceptance first; each accepted quote can generate one contract.")
+        if st.button("Go to quotes"):go("Quotes",editing=None)
+        return
+    ids=[d["id"] for d in allowed]
+    picked=editing.get("source")
+    if picked and picked not in ids:
+        st.warning("The selected quote is no longer eligible. It may already have a contract or its current revision may not be accepted.")
+        if st.button("Choose another accepted quote"):go("Contracts",editing={"kind":"Contract","source":None},editor_nonce=M.uid())
+        return
+    nonce=SS.get("editor_nonce","contract")
+    chosen=st.selectbox("Accepted quotation",ids,index=ids.index(picked) if picked in ids else 0,
+        format_func=lambda i:M.doc_by_id(raw_state,i)["number"]+" · "+M.latest(M.doc_by_id(raw_state,i))["client"]+" · R"+str(len(M.doc_by_id(raw_state,i)["versions"])).zfill(2),
+        key="contract_source_"+nonce)
+    quote=M.doc_by_id(raw_state,chosen)
+    rev=len(quote["versions"])
+    if picked==chosen and editing.get("sourceRevision") not in (None,rev):
+        st.warning("The quotation has a different accepted revision. Return to Quotes and review that revision first.")
+        return
+    v=copy.deepcopy(M.latest(quote))
+    v.update(date=M.today(),due="",reason=f"Converted from {quote['number']} R{rev:02d}")
+    default=M.default_contract_details(raw_state,v,quote["projectId"])
+    tag=f"contract_{nonce}_{chosen}_{rev}"
+    virtual={"type":"Contract","number":"Assigned on save","sourceNumber":quote["number"],"sourceRevision":rev,
+             "quoteNumber":quote["number"],"versions":[v],"payments":[],"status":"Draft","currentRevision":1}
+    with st.container(border=True):
+        st.markdown("**"+v["title"]+"**")
+        st.caption(v["client"]+" · "+v["address"])
+        a,b,c=st.columns(3)
+        a.metric("Quote",quote["number"]);b.metric("Source revision",f"R{rev:02d}");c.metric("Contract total",M.money(M.calc(v)["total"]))
+        st.caption("A new contract number is assigned when saved. The accepted commercial schedule is copied exactly.")
+    details=contract_fields(default,tag,v)
+    v["contractDetails"]=details
+    with st.expander("Contract agreement preview",expanded=True):
+        st.markdown(html_preview(virtual,v,1),unsafe_allow_html=True)
+    st.warning("Sample terms are not a legally reviewed contract. Review project-specific requirements and any prescribed consumer notices before issuing or signing.")
+    if st.button("Create contract agreement",type="primary",key=tag+"_create"):
+        ok,new_id=write(lambda state:M.convert(state,chosen,details,expected_revision=rev),"Contract agreement created.")
+        if ok:go("Contracts",editing=None,selected_doc=new_id)
+
+
 def doc_editor(editing):
     doc=M.doc_by_id(raw_state,editing.get("id")) if editing.get("id") else None
     kind=doc["type"] if doc else "Quote"
@@ -569,6 +655,9 @@ def doc_editor(editing):
     v={"title":title,"client":customer,"address":address,"phone":phone,"email":email,"date":issued.isoformat(),"completion":completion.isoformat(),
        "due":due,"items":items,"discount":float(discount),"tax":float(tax),"deposit":float(deposit),"notes":notes,"payment":payment,
        "company":copy.deepcopy(raw_state["company"]),"reason":reason,"createdAt":M.timestamp()}
+    if kind=="Contract":
+        details=base.get("contractDetails") or M.default_contract_details(raw_state,v,doc["projectId"])
+        v["contractDetails"]=contract_fields(details,tag+"_contract",v)
     # The live preview is a separate, printable document made from the current widget values.
     with st.expander("Live quotation / document preview",expanded=True):
         preview_doc=copy.deepcopy(virtual);preview_doc["versions"]=[v]
@@ -616,7 +705,7 @@ def render_document(doc, read_only=False, widget_prefix=""):
                     go(page,editing={"id":doc["id"],"kind":doc["type"]},editor_nonce=M.uid())
                 next_status=M.TRANSITIONS[doc["type"]].get(doc["status"])
                 if next_status:
-                    confirm=st.checkbox(f"I confirm the document has been {next_status.lower()} externally.",key="confirm_"+scope+next_status)
+                    confirm=st.checkbox("I confirm both parties have signed this contract revision externally." if next_status=="Signed" else f"I confirm the document has been {next_status.lower()} externally.",key="confirm_"+scope+next_status)
                     if st.button("Record "+next_status.lower()+" status",type="primary",disabled=not confirm,key="status_"+scope):
                         success_rerun(write(lambda s:M.transition(s,doc["id"],next_status),"Status updated.")[0])
                     st.caption("This records status only; it does not send email or sign an agreement.")
@@ -627,8 +716,11 @@ def render_document(doc, read_only=False, widget_prefix=""):
                 elif (doc["type"],doc["status"]) in {("Quote","Accepted"),("Contract","Signed")}:
                     next_type="contract" if doc["type"]=="Quote" else "invoice"
                     if st.button("Create "+next_type,type="primary",key="convert_"+scope,width="stretch"):
-                        ok,new_id=write(lambda s:M.convert(s,doc["id"]),f"{next_type.title()} created.")
-                        if ok:go("Contracts" if next_type=="contract" else "Invoices",selected_doc=new_id,editing=None)
+                        if next_type=="contract":
+                            go("Contracts",editing={"kind":"Contract","source":doc["id"],"sourceRevision":len(doc["versions"])},editor_nonce=M.uid())
+                        else:
+                            ok,new_id=write(lambda s:M.convert(s,doc["id"]),f"{next_type.title()} created.")
+                            if ok:go("Invoices",selected_doc=new_id,editing=None)
         if doc["type"]=="Invoice":
             with st.container(border=True):
                 st.subheader("Payments")
@@ -656,7 +748,11 @@ def render_document(doc, read_only=False, widget_prefix=""):
 def docs_page(kind):
     editing=SS.get("editing")
     if editing and editing.get("kind")==kind:
-        doc_editor(editing);return
+        if kind=="Contract" and not editing.get("id"):
+            contract_builder(editing)
+        else:
+            doc_editor(editing)
+        return
     label={"Quote":"Quotes","Contract":"Contracts","Invoice":"Invoices"}[kind]
     header(label,{"Quote":"Create, revise and approve estimates.","Contract":"Agreements converted from accepted quotes.","Invoice":"Issued invoices, payments and outstanding balances."}[kind])
     docs=[d for d in data["docs"] if d["type"]==kind]
@@ -669,8 +765,13 @@ def docs_page(kind):
         cols[2].metric("Drafts",sum(d["status"]=="Draft" for d in docs));cols[3].metric("Accepted" if kind=="Quote" else "Signed",sum(d["status"]==("Accepted" if kind=="Quote" else "Signed") for d in docs))
     if kind=="Quote":
         if st.button("＋ New quote",type="primary"):new_quote()
+    elif kind=="Contract":
+        a,b=st.columns(2)
+        if a.button("＋ New contract from accepted quote",type="primary"):
+            go("Contracts",editing={"kind":"Contract","source":None},editor_nonce=M.uid())
+        if b.button("View quotes"):go("Quotes",editing=None)
     else:
-        if st.button("View "+("quotes" if kind=="Contract" else "contracts")):go("Quotes" if kind=="Contract" else "Contracts",editing=None)
+        if st.button("View contracts"):go("Contracts",editing=None)
     if not docs:
         st.info("No documents yet.");return
     a,b=st.columns(2)
@@ -723,11 +824,31 @@ def settings_page():
             if not name.strip():raise ValueError("Company name is required.")
             s["company"]={"name":name,"phone":phone,"email":email,"hst":hst,"address":address,"payment":payment}
         success_rerun(write(update,"Company details saved.")[0])
+    st.subheader("Standard contract terms")
+    st.caption("These editable clauses are copied into newly created agreements. Existing contracts and revisions do not change when the template is updated.")
+    with st.expander("Edit reusable terms and conditions"):
+        terms=clause_editor(M.contract_template(raw_state),"company_template_"+str(raw_state.get("revision",0)))
+        if st.button("Save contract terms template",type="primary"):
+            def update_terms(state):
+                M.validate_contract_terms(terms)
+                state["contractTemplate"]=copy.deepcopy(terms)
+            success_rerun(write(update_terms,"Standard contract terms saved.")[0])
     st.subheader("Workspace backup")
     backup=copy.deepcopy(raw_state);backup.pop("users",None)
     st.download_button("Export records (JSON)",json.dumps(backup,indent=2),file_name=f"stoneway-backup-{M.today()}.json",mime="application/json")
     if not SHARED:
         st.warning("Demo data is per browser session. This is NOT live shared storage or real account authentication.")
+        with st.expander("Restore a previous demo backup"):
+            st.caption("Restore a Stoneway v1 or v2 export after an app update. Do not use this demo for confidential client data.")
+            restored=st.file_uploader("Workspace JSON export",type=["json"],key="restore_demo_json")
+            ready=st.checkbox("Replace the current demo workspace with the uploaded backup.",key="confirm_demo_restore")
+            if st.button("Restore demo backup",disabled=not(restored and ready)):
+                try:
+                    SS["demo_workspace"]=M.restore_demo_backup(restored.getvalue())
+                    SS.pop("editing",None);SS["flash"]="Workspace restored, including the original quotation revisions."
+                    go("Overview")
+                except (ValueError,TypeError) as exc:
+                    st.error(str(exc))
         if st.button("Reset sample data"):
             SS["ask_reset"]=True
         if SS.get("ask_reset") and st.button("Confirm reset demo"):
