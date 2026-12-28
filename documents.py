@@ -9,7 +9,7 @@ from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, KeepTogether, PageBreak
 from reportlab.graphics.shapes import Drawing, Polygon, Rect, String
-from stoneway_data import calc, money, paid, balance, latest, cents, decimal
+from stoneway_data import calc, money, paid, balance, latest, decimal
 
 BLUE = "#226eae"
 GREEN = "#81b43b"
@@ -37,7 +37,11 @@ def detail_rows(doc, version, rev):
         rows.append(("Contract No.", doc["number"] if kind == "Contract" else doc.get("sourceNumber", "—")))
     if kind == "Invoice":
         rows.append(("Invoice No.", doc["number"]))
-    rows += [("Revision", f"R{rev:02d}"), ("Completion", pretty_date(version.get("completion")))]
+    rows.append(("Revision", f"R{rev:02d}"))
+    if kind == "Quote":
+        rows.append(("Approximate start date", pretty_date(version.get("approximateStart"))))
+    else:
+        rows.append(("Completion", pretty_date(version.get("completion"))))
     if doc.get("sourceRevision"):
         rows.append(("Source revision", f"{doc.get('sourceNumber','—')} / R{doc['sourceRevision']:02d}"))
     if kind == "Invoice":
@@ -51,19 +55,18 @@ def recipient_rows(v):
 
 
 def footer_rows(doc, v, rev, company):
-    company_rows = [("Company name", company.get("name")), ("HST No.", company.get("hst") or "—"),
-                    ("Phone No.", company.get("phone")), ("Email", company.get("email"))]
+    company_rows = [("Company name", company.get("name"))]
+    if doc["type"] == "Invoice":
+        company_rows.append(("HST No.", company.get("hst") or "—"))
+    company_rows.extend([("Phone No.", company.get("phone")), ("Email", company.get("email"))])
     if company.get("address"):
         company_rows.append(("Address", company["address"]))
-    total = calc(v)["total"]
     deposit = v.get("deposit", 0)
-    payment = [("Payment type", v.get("payment") or company.get("payment")), ("Email", company.get("email")), ("Deposit terms", money(deposit))]
+    payment = [("Payment type", v.get("payment") or company.get("payment")), ("Email", company.get("email")), ("Deposit terms" if doc["type"] == "Invoice" else "Required deposit", money(deposit))]
     if doc["type"] == "Invoice":
         current = rev == doc.get("currentRevision", len(doc.get("versions", [])))
         payment.extend([("Payments received", money(paid(doc)) if current else "—"),
                         ("Balance due", money(balance(doc)) if current else "—")])
-    else:
-        payment.append(("Balance after deposit", money(max(0, cents(total)-cents(deposit)))))
     return company_rows, payment
 
 
@@ -155,7 +158,7 @@ def pdf_bytes(doc, v, rev):
     logo.add(Rect(136,61,10,12,fillColor=green,strokeColor=None))
     logo.add(String(140,26,"STONEWAY",fontName="Helvetica-Bold",fontSize=36,fillColor=green,textAnchor="middle"))
     logo.add(String(140,8,"LANDSCAPE & RENOVATION",fontName="Helvetica-Bold",fontSize=12,fillColor=colors.HexColor("#15212a"),textAnchor="middle"))
-    left=[tbl(detail_rows(doc,v,rev),[90,148]),Spacer(1,6),p("RECIPIENT",bold),Spacer(1,3),tbl(recipient_rows(v),[72,166])]
+    left=[tbl(detail_rows(doc,v,rev),[112,126] if doc["type"]=="Quote" else [90,148]),Spacer(1,6),p("RECIPIENT",bold),Spacer(1,3),tbl(recipient_rows(v),[72,166])]
     top=Table([[left,logo]],colWidths=[250,300],hAlign="LEFT")
     top.setStyle(TableStyle([("VALIGN",(0,0),(-1,-1),"MIDDLE"),("LEFTPADDING",(0,0),(-1,-1),0),("RIGHTPADDING",(0,0),(-1,-1),0),("TOPPADDING",(0,0),(-1,-1),0),("BOTTOMPADDING",(0,0),(-1,-1),0)]))
     story.extend([top,Spacer(1,10)])

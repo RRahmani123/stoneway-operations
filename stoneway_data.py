@@ -27,7 +27,7 @@ WORKSPACE_MAX = 28 * 1024 * 1024
 # Editable starting point, not a certified legal agreement or prescribed legal notice.
 DEFAULT_CONTRACT_TERMS = [
     {"title": "Scope of work and materials", "body": "The accepted quotation and commercial schedule define the work, included materials and exclusions. Work or materials not expressly included are outside the scope unless approved in writing."},
-    {"title": "Contract price and payments", "body": "The commercial page lists the price, taxes and deposit. Received deposits are credited against the price. Unless stated otherwise in the special conditions, the balance is due on completion, subject to applicable statutory holdbacks and approved changes."},
+    {"title": "Contract price and payments", "body": "The commercial page lists the price, taxes and required deposit. Received deposits are credited against the price. Unless stated otherwise in the special conditions, the balance is due on completion, subject to applicable statutory holdbacks and approved changes."},
     {"title": "Changes and additional work", "body": "Changes to scope, materials, price or schedule require written agreement by both parties before proceeding. Additional work must identify its cost and schedule effect."},
     {"title": "Site access, permits and preparation", "body": "The client will provide reasonable access and identify known limitations. The parties will agree responsibility for permits, approvals, utilities and site preparation before work starts. The contractor will maintain safe working practices and reasonable housekeeping."},
     {"title": "Existing conditions and delays", "body": "The contractor will notify the client of concealed defects, unsuitable ground, unsafe conditions or other unforeseen circumstances and discuss impacts before proceeding with affected work. Weather, supply and access delays will be communicated promptly."},
@@ -45,9 +45,7 @@ def contract_template(state):
 
 def default_contract_details(state, quote_version, project_id):
     project = project_by_id(state, project_id) or {}
-    start = project.get("start") or today()
-    if quote_version.get("completion") and start > quote_version["completion"]:
-        start = quote_version["completion"]
+    start = quote_version.get("approximateStart") or project.get("start") or today()
     return {
         "startDate": start,
         "clientSignatory": quote_version.get("client", ""),
@@ -181,7 +179,8 @@ def event(state, text):
 def version_for(project, company):
     return {"title": project["name"], "client": project["client"], "address": project["address"],
             "email": project.get("email", ""), "phone": project.get("phone", ""),
-            "date": today(), "completion": project.get("end", today(30)), "due": today(30),
+            "date": today(), "approximateStart": project.get("start") or today(),
+            "completion": project.get("end", today(30)), "due": today(30),
             "items": [{"desc": "", "qty": 1.0, "price": 0.0}], "tax": 13.0, "discount": 0.0,
             "deposit": 0.0, "notes": "", "payment": company["payment"], "company": deepcopy(company),
             "reason": "Initial issue", "createdAt": timestamp()}
@@ -209,7 +208,12 @@ def validate_version(v):
     if not 0 <= decimal(v.get("discount")) <= decimal(p["subtotal"]):
         raise ValueError("Discount must not exceed subtotal.")
     if not 0 <= decimal(v.get("deposit")) <= decimal(p["total"]):
-        raise ValueError("Deposit terms must not exceed the total.")
+        raise ValueError("Required deposit must not exceed the total.")
+    if v.get("approximateStart"):
+        try:
+            date.fromisoformat(v["approximateStart"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Enter a valid approximate start date.") from exc
     if v.get("due") and v.get("date") and v["due"] < v["date"]:
         raise ValueError("Payment due date must not be before document date.")
 
@@ -260,7 +264,7 @@ def transition(state, doc_id, next_status):
     event(state, f"{doc['number']} marked {next_status.lower()}")
 
 
-def convert(state, doc_id, contract_details=None, expected_revision=None):
+def convert(state, doc_id, contract_details=None, expected_revision=None, target_completion=None):
     source = doc_by_id(state, doc_id)
     if not source or (source["type"], source["status"]) not in {("Quote", "Accepted"), ("Contract", "Signed")}:
         raise ValueError("Source must be accepted or signed before conversion.")
@@ -276,6 +280,8 @@ def convert(state, doc_id, contract_details=None, expected_revision=None):
         v.pop("contractDetails", None)  # terms stay with the signed contract; invoices retain its source reference
     else:
         v["due"] = ""
+        if target_completion is not None:
+            v["completion"] = target_completion
         details = deepcopy(contract_details) if contract_details is not None else default_contract_details(state, v, source["projectId"])
         validate_contract_details(details, v)
         v["contractDetails"] = details

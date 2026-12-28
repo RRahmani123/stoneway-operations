@@ -126,6 +126,51 @@ class StonewayTests(unittest.TestCase):
         text=html_preview(self.quote,m.latest(self.quote),2)
         self.assertIn("$5,140.00",text);self.assertIn("$668.20",text);self.assertIn("$5,808.20",text)
 
+    def test_v3_document_labels_and_payment_totals(self):
+        for d in self.s["docs"]:
+            v=copy.deepcopy(m.latest(d))
+            v["company"]["hst"]="TEST-HST-REGISTRATION"
+            text=html_preview(d,v,len(d["versions"]))
+            self.assertNotIn("Balance after deposit",text)
+            self.assertIn("HST (13%)",text)
+            if d["type"] in ("Quote","Contract"):
+                self.assertIn("Required deposit",text)
+                self.assertNotIn("HST No.",text)
+                self.assertNotIn("TEST-HST-REGISTRATION",text)
+                self.assertNotIn("Deposit terms",text)
+            else:
+                for label in ("HST No.","TEST-HST-REGISTRATION","Payments received","Balance due"):
+                    self.assertIn(label,text)
+            if d["type"]=="Quote":
+                self.assertIn("Approximate start date",text)
+                self.assertNotIn(">Completion<",text)
+
+    def test_approximate_start_separate_from_contract_completion(self):
+        q=next(d for d in self.s["docs"] if d["status"]=="Sent")
+        old=copy.deepcopy(m.latest(q))
+        v=copy.deepcopy(old)
+        v["approximateStart"]=m.today(45)
+        m.revise(self.s,q["id"],v,"Updated anticipated start")
+        self.assertEqual(q["versions"][0],old)
+        m.transition(self.s,q["id"],"Sent")
+        m.transition(self.s,q["id"],"Accepted")
+        details=m.default_contract_details(self.s,m.latest(q),q["projectId"])
+        self.assertEqual(details["startDate"],m.today(45))
+        with self.assertRaises(ValueError):
+            m.convert(self.s,q["id"],details,target_completion=m.today(40))
+        c=m.doc_by_id(self.s,m.convert(self.s,q["id"],details,target_completion=m.today(75)))
+        self.assertEqual(m.latest(c)["completion"],m.today(75))
+        self.assertEqual(m.latest(q)["completion"],old["completion"])
+        self.assertEqual(m.calc(m.latest(c)),m.calc(m.latest(q)))
+
+    def test_legacy_quote_has_no_fabricated_start(self):
+        v=copy.deepcopy(m.latest(self.quote))
+        v.pop("approximateStart")
+        from documents import detail_rows
+        rows=dict(detail_rows(self.quote,v,2))
+        self.assertEqual(rows["Approximate start date"],"—")
+        self.assertNotIn("Completion",rows)
+
     def test_sqlite_accounts_and_concurrency(self):
         with tempfile.TemporaryDirectory() as directory:
             store=m.Store(sqlite_path=str(Path(directory)/"stoneway.sqlite3"))

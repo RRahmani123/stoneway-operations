@@ -507,12 +507,15 @@ def clause_editor(terms, tag):
     return result
 
 
-def contract_fields(details,tag,version):
+def contract_fields(details,tag,version,editable_completion=False):
     st.subheader("Contract terms and signatures")
     st.caption("Edit the sample clauses for this project. Specify the actual warranty, payment schedule, permit responsibilities and any mandatory cancellation disclosures before signing.")
     a,b=st.columns(2)
     start=a.date_input("Planned start date",date_value(details.get("startDate")),key=tag+"_start")
-    b.text_input("Target completion",pretty_date(version.get("completion")),disabled=True,key=tag+"_end_display")
+    if editable_completion:
+        version["completion"]=b.date_input("Target completion date",date_value(version.get("completion")),key=tag+"_end").isoformat()
+    else:
+        b.text_input("Target completion",pretty_date(version.get("completion")),disabled=True,key=tag+"_end_display")
     a,b=st.columns(2)
     client_name=a.text_input("Client signatory name",details.get("clientSignatory") or version.get("client",""),key=tag+"_client_sign",max_chars=160)
     rep=b.text_input("Company representative name",details.get("companySignatory",""),key=tag+"_company_sign",max_chars=160,placeholder="Name of authorized signatory")
@@ -561,13 +564,13 @@ def contract_builder(editing):
         a,b,c=st.columns(3)
         a.metric("Quote",quote["number"]);b.metric("Source revision",f"R{rev:02d}");c.metric("Contract total",M.money(M.calc(v)["total"]))
         st.caption("A new contract number is assigned when saved. The accepted commercial schedule is copied exactly.")
-    details=contract_fields(default,tag,v)
+    details=contract_fields(default,tag,v,editable_completion=True)
     v["contractDetails"]=details
     with st.expander("Contract agreement preview",expanded=True):
         st.markdown(html_preview(virtual,v,1),unsafe_allow_html=True)
     st.warning("Sample terms are not a legally reviewed contract. Review project-specific requirements and any prescribed consumer notices before issuing or signing.")
     if st.button("Create contract agreement",type="primary",key=tag+"_create"):
-        ok,new_id=write(lambda state:M.convert(state,chosen,details,expected_revision=rev),"Contract agreement created.")
+        ok,new_id=write(lambda state:M.convert(state,chosen,details,expected_revision=rev,target_completion=v["completion"]),"Contract agreement created.")
         if ok:go("Contracts",editing=None,selected_doc=new_id)
 
 
@@ -601,7 +604,11 @@ def doc_editor(editing):
         a,b,c=st.columns(3)
         a.text_input("Document No.",virtual["number"],disabled=True,key=tag+"_number")
         b.text_input("Revision",f"R{rev:02d}",disabled=True,key=tag+"_rev")
-        completion=c.date_input("Completion",date_value(base["completion"]),key=tag+"_completion")
+        if kind=="Quote":
+            approximate_start=c.date_input("Approximate start date",date_value(base.get("approximateStart") or project.get("start")),key=tag+"_approximate_start")
+            completion=date_value(project.get("end") or base.get("completion"))
+        else:
+            completion=c.date_input("Completion",date_value(base["completion"]),key=tag+"_completion")
         blue_label("RECIPIENT")
         a,b=st.columns(2)
         customer=a.text_input("Client name",base["client"],key=tag+"_client")
@@ -646,15 +653,21 @@ def doc_editor(editing):
         with a:
             blue_label("Company Details")
             c=raw_state["company"]
-            st.write(c["name"]);st.caption(f"HST: {c['hst'] or 'Not entered'} · {c['phone']}");st.caption(c["email"])
+            st.write(c["name"])
+            st.caption(f"HST: {c['hst'] or 'Not entered'} · {c['phone']}" if kind=="Invoice" else c["phone"])
+            st.caption(c["email"])
         with b:
             blue_label("Payment Details")
             payment=st.text_input("Payment type",base.get("payment",c["payment"]),key=tag+"_payment")
-            deposit=st.number_input("Deposit terms (CAD)",min_value=0.0,value=float(base.get("deposit",0)),step=100.0,key=tag+"_deposit")
+            deposit=st.number_input("Deposit terms (CAD)" if kind=="Invoice" else "Required deposit (CAD)",min_value=0.0,value=float(base.get("deposit",0)),step=100.0,key=tag+"_deposit")
         reason=st.text_input("Revision reason",key=tag+"_reason",placeholder="Reason for changing scope or price") if doc else "Initial issue"
     v={"title":title,"client":customer,"address":address,"phone":phone,"email":email,"date":issued.isoformat(),"completion":completion.isoformat(),
        "due":due,"items":items,"discount":float(discount),"tax":float(tax),"deposit":float(deposit),"notes":notes,"payment":payment,
        "company":copy.deepcopy(raw_state["company"]),"reason":reason,"createdAt":M.timestamp()}
+    if kind=="Quote":
+        v["approximateStart"]=approximate_start.isoformat()
+    elif base.get("approximateStart"):
+        v["approximateStart"]=base["approximateStart"]
     if kind=="Contract":
         details=base.get("contractDetails") or M.default_contract_details(raw_state,v,doc["projectId"])
         v["contractDetails"]=contract_fields(details,tag+"_contract",v)
@@ -839,7 +852,7 @@ def settings_page():
     if not SHARED:
         st.warning("Demo data is per browser session. This is NOT live shared storage or real account authentication.")
         with st.expander("Restore a previous demo backup"):
-            st.caption("Restore a Stoneway v1 or v2 export after an app update. Do not use this demo for confidential client data.")
+            st.caption("Restore a Stoneway v1, v2 or v3 export after an app update. Do not use this demo for confidential client data.")
             restored=st.file_uploader("Workspace JSON export",type=["json"],key="restore_demo_json")
             ready=st.checkbox("Replace the current demo workspace with the uploaded backup.",key="confirm_demo_restore")
             if st.button("Restore demo backup",disabled=not(restored and ready)):
