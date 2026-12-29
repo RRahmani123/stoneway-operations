@@ -12,7 +12,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-APP_RELEASE = "10.2"
+APP_RELEASE = "11.0"
 
 st.set_page_config(page_title="Stoneway Operations", page_icon="🌿", layout="wide", initial_sidebar_state="expanded")
 
@@ -20,7 +20,7 @@ st.set_page_config(page_title="Stoneway Operations", page_icon="🌿", layout="w
 def deployment_mismatch(filename):
     # Stop before reading or changing workspace data if the code bundle is mixed.
     st.error(f"Stoneway V{APP_RELEASE}: incompatible or missing {filename}.")
-    st.write("Upload app.py, stoneway_data.py and documents.py from the same update ZIP to the root of your GitHub repository. Do not upload the ZIP itself or create an extra folder.")
+    st.write("Upload app.py, stoneway_data.py, documents.py, managed_auth.py and requirements.txt from the same update ZIP to the root of your GitHub repository. Do not upload the ZIP itself or create an extra folder.")
     st.write("After Streamlit finishes updating, reboot the app if the message remains. If using demo mode, export your workspace backup before rebooting when possible.")
     st.stop()
 
@@ -50,6 +50,15 @@ if getattr(D,"STONEWAY_RELEASE",None)!=APP_RELEASE or not all(
     deployment_mismatch("documents.py")
 
 html_preview,pdf_bytes,TITLE,pretty_date=D.html_preview,D.pdf_bytes,D.TITLE,D.pretty_date
+try:
+    import managed_auth as A
+except ModuleNotFoundError as exc:
+    if exc.name!="managed_auth":
+        raise
+    deployment_mismatch("managed_auth.py")
+if getattr(A,"STONEWAY_RELEASE",None)!=APP_RELEASE:
+    deployment_mismatch("managed_auth.py")
+
 
 st.markdown("""<style>
 [data-testid="stSidebar"]{background:#203c2a!important}
@@ -119,9 +128,39 @@ def setting(name, default=""):
 
 
 MODE = str(setting("STONEWAY_MODE", "demo")).lower()
-SHARED = MODE == "shared"
+MANAGED = MODE == "secure"
+SHARED = MODE in {"shared","secure"}
+if MODE not in {"demo","shared","secure"}:
+    st.error("Invalid STONEWAY_MODE. Use demo, shared (legacy pilot), or secure.")
+    st.stop()
 store = None
-if SHARED:
+AUTH=None
+if MANAGED:
+    try:
+        database_url=str(setting("DATABASE_URL"))
+        if not database_url:
+            raise ValueError("Secure mode requires PostgreSQL.")
+        from psycopg.conninfo import conninfo_to_dict
+        if conninfo_to_dict(database_url).get("sslmode") not in {"require","verify-ca","verify-full"}:
+            raise ValueError("Use a TLS-enabled database URL.")
+        owner_id=M.canonical_auth_id(setting("STONEWAY_OWNER_UID"))
+        owner_email=str(setting("STONEWAY_OWNER_EMAIL")).strip().lower()
+        if not owner_email or "@" not in owner_email:
+            raise ValueError("Configure owner email.")
+        AUTH=A.ManagedAuth(setting("SUPABASE_URL"),setting("SUPABASE_PUBLISHABLE_KEY"),setting("SUPABASE_SECRET_KEY"))
+        store=M.Store(database_url)
+        if not SS.get("sw_database_ready"):
+            store.initialize_managed()
+            SS["sw_database_ready"]=True
+        raw_state=store.load_with_project_codes()
+    except Exception:
+        st.error("Secure mode could not initialize. Check the V11 setup guide, Streamlit Secrets, database TLS and table-owner privileges. No demo fallback is allowed.")
+        st.stop()
+    raw_state,current_user=A.managed_sign_in(store,raw_state,AUTH,owner_id,owner_email)
+    role=current_user["role"]
+    user_name=current_user["name"]
+    allowed_ids=current_user.get("projectIds",[])
+elif SHARED:
     try:
         store = M.Store(str(setting("DATABASE_URL", "")), str(setting("STONEWAY_SQLITE_PATH", "data/stoneway.sqlite3")))
         store.initialize(str(setting("STONEWAY_ADMIN_EMAIL")), str(setting("STONEWAY_ADMIN_PASSWORD")),
@@ -129,6 +168,9 @@ if SHARED:
         raw_state = store.load_with_project_codes()
     except Exception:
         st.error("Shared mode could not initialize. Verify the database connection and administrator email/password in Streamlit Secrets. A new workspace requires a password of at least 12 characters.")
+        st.stop()
+    if raw_state.get("authMode")=="managed":
+        st.error("This workspace uses managed authentication. Set STONEWAY_MODE to secure; legacy sign-in is disabled.")
         st.stop()
     current_user = next((u for u in raw_state["users"] if u["id"] == SS.get("user_id") and u["active"]), None)
     if not current_user:
@@ -191,11 +233,12 @@ employee = role == "employee"
 client = role == "client"
 
 
-def _commit(mutator, message="Saved."):
+def _commit(mutator, message="Saved.",notify_changes=True):
     try:
         new = copy.deepcopy(raw_state)
         result = mutator(new)
-        M.record_document_notifications(raw_state,new,actor_id,demo=not SHARED)
+        if notify_changes:
+            M.record_document_notifications(raw_state,new,actor_id,demo=not SHARED)
         if SHARED:
             store.save(new, raw_state["revision"])
         else:
@@ -305,8 +348,9 @@ st.sidebar.caption(f"LANDSCAPING & RENOVATION · V{APP_RELEASE}")
 if not SHARED:
     st.sidebar.info("Demo · Sample data only")
 else:
-    st.sidebar.caption(f"{user_name} · {role.title()}")
-pages = (["Overview"] if not client else []) + ["Projects","Schedule"] + (["Notifications","File approvals","Quotes","Contracts","Invoices","Payments","Company settings"] if admin else [])
+    st.sidebar.caption(f"{user_name} · {'Owner' if MANAGED and current_user.get('isOwner') else role.title()}")
+    if not MANAGED: st.sidebar.warning("Legacy pilot login — migrate to secure mode.")
+pages = (["Overview"] if not client else []) + ["Projects","Schedule"] + (["Notifications","File approvals","Quotes","Contracts","Invoices","Payments","Users & Access","Company settings"] if admin else [])
 stored_page = SS.get("page", pages[0])
 if stored_page not in pages:
     stored_page = pages[0]
@@ -348,6 +392,29 @@ def notification_badge():
     st.caption(f"Files awaiting approval: {cached['pending']}")
 
 
+@st.fragment(run_every="15s" if MANAGED else None)
+def access_guard():
+    if not MANAGED:
+        return
+    if time.time()-SS.get("sw_activity",0)>30*60 or time.time()-SS.get("sw_started",0)>12*3600:
+        A.clear_auth(AUTH,SS);st.rerun()
+    try:
+        if store.current_revision()!=raw_state["revision"]:
+            fresh=store.load()
+            user=next((u for u in fresh["users"] if u["id"]==actor_id),None)
+            fields=("active","role","authId","email","phone","projectIds","isOwner")
+            if not user or any(user.get(k)!=current_user.get(k) for k in fields):
+                st.rerun()
+            # Re-scope when an assigned project is closed or reopened.
+            old_visible={p["id"] for p in data["projects"]}
+            if not admin and old_visible!={p["id"] for p in fresh["projects"] if p["id"] in user.get("projectIds",[]) and M.active(p)}:
+                st.rerun()
+    except Exception:
+        st.rerun()
+
+if MANAGED:
+    with st.sidebar:
+        access_guard()
 if admin:
     with st.sidebar:
         notification_badge()
@@ -356,8 +423,11 @@ if SHARED:
     if st.sidebar.button("Refresh workspace"):
         st.rerun()
     if st.sidebar.button("Sign out"):
-        SS.pop("user_id", None)
-        SS.pop("editing", None)
+        if MANAGED:
+            A.clear_auth(AUTH,SS)
+        else:
+            SS.pop("user_id", None)
+            SS.pop("editing", None)
         st.rerun()
 if SS.get("flash"):
     st.toast(SS.pop("flash"))
@@ -697,7 +767,7 @@ def projects_page():
                 SS["project_form"]=False;st.rerun()
             return
     if not data["projects"]:
-        st.info("No active projects available." if client else "Create your first project.")
+        st.info("No assigned active projects available." if not admin else "Create your first project.")
         return
     options=[p["id"] for p in data["projects"]]
     select=SS.get("selected_project")
@@ -732,6 +802,14 @@ def projects_page():
         if admin:
             with st.expander("Edit project details"):
                 project_editor(p)
+        elif employee and M.active(p):
+            with st.form("employee_progress_"+pid):
+                progress=st.slider("Update work progress (%)",0,100,int(p["progress"]))
+                note=st.text_area("Progress note (admin only)",max_chars=1000)
+                submit=st.form_submit_button("Save progress",type="primary")
+            st.caption("Only an administrator can formally complete or close the project.")
+            if submit:
+                success_rerun(_commit(lambda s:M.employee_progress(s,pid,int(progress),note,actor_id,demo=not SHARED),"Progress updated.")[0])
     with tabs[1]:
         if p["tasks"]:table([{k:v for k,v in row.items() if k not in {"Project","Project ID"}} for row in all_tasks([p])])
         else:st.info("No scheduled work yet.")
@@ -742,6 +820,14 @@ def projects_page():
                 with st.expander("Edit scheduled task"):
                     tid=st.selectbox("Task",[t["id"] for t in p["tasks"]],format_func=lambda x:next(t["name"] for t in p["tasks"] if t["id"]==x))
                     task_editor(p,next(t for t in p["tasks"] if t["id"]==tid))
+        elif employee and M.active(p) and p["tasks"]:
+            with st.form("employee_task_status_"+pid):
+                tid=st.selectbox("Scheduled task",[t["id"] for t in p["tasks"]],format_func=lambda x:next(t["name"] for t in p["tasks"] if t["id"]==x))
+                task=next(t for t in p["tasks"] if t["id"]==tid)
+                status=st.selectbox("Task status",M.TASK_STATUSES,index=M.TASK_STATUSES.index(task["status"]))
+                submit=st.form_submit_button("Update task status")
+            if submit:
+                success_rerun(_commit(lambda s:M.employee_task_status(s,pid,tid,status,actor_id,demo=not SHARED),"Scheduled task updated.")[0])
     with tabs[2]:
         project_files(p)
     with tabs[3]:
@@ -1237,6 +1323,123 @@ def payments_page():
     if st.button("Open invoices"):go("Invoices",editing=None)
 
 
+def users_access_page():
+    if not admin:
+        return
+    header("Users & Access","Manage authorized accounts, project assignments and access history.")
+    if not MANAGED:
+        st.info("Secure account management is available once STONEWAY_MODE is set to secure and Supabase is configured.")
+        if SHARED and st.button("Open legacy accounts"):
+            go("Company settings")
+        if not SHARED:
+            table([{"Name":"Company owner","Role":"Administrator","Sign-in":"Email + password + MFA","Projects":"All"},
+                   {"Name":"Employee preview","Role":"Employee","Sign-in":"Phone OTP","Projects":"Assigned"},
+                   {"Name":"Client preview","Role":"Client","Sign-in":"Phone OTP","Projects":"Assigned"}])
+            st.caption("Illustrative accounts only; demo roles do not grant real access.")
+        return
+    users=raw_state["users"]
+    owner=bool(current_user.get("isOwner"))
+    a,b,c=st.columns(3)
+    a.metric("Administrators",sum(u["role"]=="admin" and bool(u.get("authId")) and u.get("active") for u in users))
+    b.metric("Employees",sum(u["role"]=="employee" and bool(u.get("authId")) and u.get("active") for u in users))
+    c.metric("Clients",sum(u["role"]=="client" and bool(u.get("authId")) and u.get("active") for u in users))
+    table([{"Name":u["name"],"Role":"Owner" if u.get("isOwner") else u["role"].title(),
+            "Registered login":u.get("email") or u.get("phone") or "—",
+            "State":("Active" if u.get("active") else "Disabled") if u.get("authId") else "Legacy — not linked",
+            "Projects":"All" if u["role"]=="admin" else ", ".join(project_label(M.project_by_id(raw_state,pid)) for pid in u.get("projectIds",[]) if M.project_by_id(raw_state,pid))}
+           for u in users])
+    with st.expander("Add or link a user",expanded=True):
+        operation=st.radio("Account method",["Create phone OTP account","Link existing Supabase identity"],horizontal=True)
+        choices=["employee","client"]+(["admin"] if owner and operation=="Link existing Supabase identity" else [])
+        role=st.selectbox("Account role",choices,format_func=str.title,key="access_new_role_"+operation)
+        legacy_candidates=[u for u in users if not u.get("authId") and u["role"]==role and not u.get("isOwner")]
+        legacy=st.selectbox("Legacy account to preserve (optional)",["New account"]+[u["id"] for u in legacy_candidates],
+            format_func=lambda x:x if x=="New account" else next(u["name"]+" · "+u.get("email","") for u in legacy_candidates if u["id"]==x),
+            key="access_legacy_"+role+operation)
+        pids=[p["id"] for p in raw_state["projects"] if M.active(p)]
+        with st.form("access_register_"+role+operation):
+            name=st.text_input("User name",value=next((u["name"] for u in legacy_candidates if u["id"]==legacy),""))
+            address=st.text_input("Verified email" if role=="admin" else "Registered mobile phone",placeholder="name@company.ca" if role=="admin" else "+1 613 555 0100")
+            auth_uid=st.text_input("Supabase Auth user UUID") if operation=="Link existing Supabase identity" else ""
+            assigned=st.multiselect("Assigned active projects",pids,default=[pid for pid in next((u.get("projectIds",[]) for u in legacy_candidates if u["id"]==legacy),[]) if pid in pids],
+                format_func=lambda x:project_label(M.project_by_id(raw_state,x))) if role!="admin" else []
+            verified=st.checkbox("I have confirmed this person's contact details and authorization.") 
+            submit=st.form_submit_button("Add user",type="primary")
+        if submit:
+            created_id=None
+            try:
+                if not verified:
+                    raise ValueError("Confirm the intended user and contact details.")
+                legacy_id=None if legacy=="New account" else legacy
+                if role=="admin":
+                    expected=address.strip().lower()
+                    if "@" not in expected:
+                        raise ValueError("Enter the verified administrator email.")
+                else:
+                    expected=M.canonical_phone(address)
+                if operation=="Create phone OTP account":
+                    # Validate before calling the external provider; no duplicate or unassigned identities.
+                    probe={"id":M.canonical_auth_id("00000000-0000-4000-8000-000000000000"),"phone":expected}
+                    M.register_managed_user(copy.deepcopy(raw_state),actor_id,name,role,probe,assigned,legacy_id)
+                    identity=AUTH.create_phone_user(expected)
+                    created_id=identity["id"]
+                else:
+                    identity=AUTH.lookup_user(auth_uid)
+                if (identity["email"] if role=="admin" else identity["phone"])!=expected:
+                    raise ValueError("The Supabase identity does not match the specified contact details.")
+                ok,_=write(lambda s:M.register_managed_user(s,actor_id,name,role,identity,assigned,legacy_id),"User registered. Share the app link through a trusted channel.")
+                if ok:st.rerun()
+                elif created_id:
+                    st.warning("Phone identity was created, but the workspace save failed. Link that identity instead of recreating it.")
+                    st.code(created_id)
+            except ValueError as exc:
+                st.error(str(exc))
+                if created_id:st.code(created_id)
+            except Exception:
+                st.error("The provider could not create or verify this identity. Check Supabase, and use Link existing identity if the account already exists.")
+                if created_id:st.code(created_id)
+        st.caption("New administrators must first be created and email-verified in Supabase. Only the owner can link them. Phone users verify their phone by SMS on first sign-in.")
+    editable=[u for u in users if u.get("authId") and not u.get("isOwner") and u["id"]!=actor_id and (u["role"]!="admin" or owner)]
+    if editable:
+        with st.expander("Edit assignments or revoke access"):
+            target=st.selectbox("User",[u["id"] for u in editable],format_func=lambda x:next(u["name"]+" · "+u["role"] for u in editable if u["id"]==x))
+            person=next(u for u in editable if u["id"]==target)
+            with st.form("access_edit_"+target):
+                new_name=st.text_input("Name",person["name"])
+                pids=[p["id"] for p in raw_state["projects"]]
+                projects=st.multiselect("Assigned projects",pids,default=[pid for pid in person.get("projectIds",[]) if pid in pids],format_func=lambda x:project_label(M.project_by_id(raw_state,x))) if person["role"]!="admin" else []
+                enabled=st.checkbox("Account enabled",value=person["active"])
+                submit=st.form_submit_button("Save access changes",type="primary")
+            if submit:
+                success_rerun(write(lambda s:M.update_managed_user(s,actor_id,target,new_name,projects,enabled),"User access updated.")[0])
+            st.caption("Revoking access blocks subsequent server requests and refreshes. Files already downloaded cannot be recalled.")
+    with st.expander("Change my administrator password"):
+        with st.form("change_admin_password",clear_on_submit=True):
+            old_password=st.text_input("Current password",type="password")
+            new_password=st.text_input("New password (12+ characters)",type="password")
+            confirm_password=st.text_input("Confirm new password",type="password")
+            change=st.form_submit_button("Change password",type="primary")
+        if change:
+            if len(new_password)<12 or new_password!=confirm_password or new_password==old_password:
+                st.error("Use a new unique password with at least 12 characters and matching confirmation.")
+            else:
+                try:
+                    AUTH.change_password(SS["sw_tokens"],old_password,new_password)
+                except Exception:
+                    st.error("Password change was not confirmed. Check your current password or contact your identity administrator.")
+                else:
+                    write(lambda s:M.access_audit(s,current_user,"Administrator password changed"),"")
+                    A.clear_auth(AUTH,SS)
+                    SS["sw_password_changed"]=True
+                    st.rerun()
+    st.subheader("Access and work activity")
+    logs=raw_state.get("accessAudit",[])
+    if logs:
+        table([{"Time":notification_time(n["at"]),"User":n["actorName"],"Role":n["role"],"Action":n["action"],"Details":n.get("detail",""),"Project":n.get("projectId","")} for n in logs[:200]])
+    else:
+        st.info("No recorded activity yet.")
+
+
 def settings_page():
     header("Company settings","Update the business and payment details used in new document revisions.")
     c=raw_state["company"]
@@ -1281,6 +1484,16 @@ def settings_page():
         if SS.get("ask_reset") and st.button("Confirm reset demo"):
             SS["demo_workspace"]=M.seed();SS.pop("ask_reset",None);go("Overview")
         return
+    if MANAGED:
+        if current_user.get("isOwner") and not raw_state["projects"] and not raw_state["docs"]:
+            with st.expander("Import existing business records (one-time, owner only)"):
+                st.caption("Import an earlier Stoneway JSON records export into this empty workspace. No former passwords, account roles or login credentials are imported.")
+                backup_upload=st.file_uploader("Stoneway JSON record export",type=["json"],key="managed_business_import",max_upload_size=M.WORKSPACE_MAX//(1024*1024))
+                confirmed=st.checkbox("Import these records into my empty managed workspace.")
+                if st.button("Import business records",disabled=not(backup_upload and confirmed),type="primary"):
+                    success_rerun(_commit(lambda s:M.import_business_backup(s,backup_upload.getvalue(),actor_id),"Business records imported.",notify_changes=False)[0])
+        st.info("Manage users and project access from Users & Access.")
+        return
     st.subheader("Employee and client access")
     st.caption("Accounts are managed here. Share credentials securely; the application does not send an invitation email.")
     table([{"Name":u["name"],"Email":u["email"],"Role":u["role"],"Active":u["active"],"Projects":", ".join(M.project_by_id(raw_state,p)["name"] for p in u["projectIds"] if M.project_by_id(raw_state,p))} for u in raw_state["users"]])
@@ -1310,5 +1523,6 @@ elif page=="Notifications" and admin:notifications_page()
 elif page=="File approvals" and admin:file_approvals_page()
 elif page in {"Quotes","Contracts","Invoices"} and admin:docs_page({"Quotes":"Quote","Contracts":"Contract","Invoices":"Invoice"}[page])
 elif page=="Payments" and admin:payments_page()
+elif page=="Users & Access" and admin:users_access_page()
 elif page=="Company settings" and admin:settings_page()
 else:projects_page()

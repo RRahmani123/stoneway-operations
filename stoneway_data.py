@@ -15,10 +15,10 @@ from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
-from uuid import uuid4
+from uuid import uuid4, UUID
 from zoneinfo import ZoneInfo
 
-STONEWAY_RELEASE = "10.2"
+STONEWAY_RELEASE = "11.0"
 
 PROJECT_STATUSES = ["Planning", "Scheduled", "In progress", "On hold", "Completed", "Cancelled"]
 TASK_STATUSES = ["Planned", "In progress", "Done", "On hold"]
@@ -240,7 +240,7 @@ def blank():
         "company": {"name": "Stoneway Landscaping & Renovation", "phone": "613 890 1000",
                     "email": "info@stonewaylandscape.ca", "hst": "", "address": "",
                     "payment": "E-transfer / Cash / Cheque"},
-        "projects": [], "docs": [], "events": [], "users": [], "notifications": [],
+        "projects": [], "docs": [], "events": [], "users": [], "notifications": [], "accessAudit": [],
         "contractTemplate": deepcopy(DEFAULT_CONTRACT_TERMS),
     }
 
@@ -609,13 +609,21 @@ def seed():
 
 def scoped(state, role, project_ids=(), actor_id=None):
     """Return only records that this role should be able to render."""
+    if state.get("authMode")=="managed":
+        u=next((u for u in state["users"] if u["id"]==actor_id and u.get("active") and u.get("authId")),None)
+        if not u or u["role"]!=role:
+            return blank()
+        project_ids=u.get("projectIds",[])
     if role == "admin":
         return deepcopy(state)
     out = blank()
     out["company"] = deepcopy(state["company"])
     out["revision"] = state["revision"]
     if role == "employee":
-        out["projects"] = deepcopy(state["projects"])
+        assigned=state.get("authMode")=="managed" or any(
+            u["id"]==actor_id and u.get("projectRestricted") for u in state.get("users",[]))
+        permitted=set(project_ids)
+        out["projects"] = deepcopy([p for p in state["projects"] if not assigned or (p["id"] in permitted and active(p))])
         for p in out["projects"]:
             p["email"] = p["phone"] = ""
             # Employees can review their own submissions; team media remains
@@ -676,7 +684,7 @@ def _file_actor(state, actor_id, allowed_roles, demo=False):
         user=actors.get(actor_id)
     else:
         user=next((u for u in state.get("users",[]) if u["id"]==actor_id and u.get("active")),None)
-    if not user or user["role"] not in allowed_roles:
+    if not user or user["role"] not in allowed_roles or (state.get("authMode")=="managed" and not user.get("authId")):
         raise ValueError("You do not have permission to perform this file action.")
     return user
 
@@ -751,6 +759,7 @@ def add_file(state, project_id, name, mime, content, category, shared, section="
 def upload_project_file(state, project_id, name, mime, content, category, shared, section, actor_id, demo=False):
     """Employees may submit files, but they cannot publish them."""
     uploader=_file_actor(state,actor_id,{"admin","employee"},demo)
+    authorize_project(state,uploader,project_id)
     if not content or len(content)>FILE_MAX:
         raise ValueError("Each file must be non-empty and no larger than 3 MB.")
     if section=="media":
@@ -931,8 +940,195 @@ def add_user(state, name, email, password, role, project_ids=()):
 
 
 def authenticate(state, email, password):
-    user = next((u for u in state["users"] if u["email"] == email.strip().lower() and u["active"]), None)
-    return user if user and verify_password(password, user["passwordHash"]) else None
+    if state.get("authMode")=="managed":
+        return None
+    user = next((u for u in state["users"] if u.get("email") == email.strip().lower() and u["active"] and not u.get("authId")), None)
+    return user if user and verify_password(password, user.get("passwordHash","")) else None
+
+
+def canonical_phone(value,provider=False):
+    raw=str(value or "").strip()
+    if not re.fullmatch(r"[+0-9() .-]+",raw) or raw.count("+")>1 or ("+" in raw and not raw.startswith("+")):
+        raise ValueError("Enter a valid phone number including country code.")
+    digits=re.sub(r"\D","",raw)
+    if not raw.startswith("+") and not provider and len(digits)==10:
+        digits="1"+digits
+    if not 8<=len(digits)<=15 or digits.startswith("0") or (not raw.startswith("+") and not provider and (len(digits)!=11 or not digits.startswith("1"))):
+        raise ValueError("Enter a valid international phone number (e.g. +16135550100).")
+    return "+"+digits
+
+
+def canonical_auth_id(value):
+    try:
+        return str(UUID(str(value)))
+    except (ValueError,TypeError,AttributeError) as exc:
+        raise ValueError("Enter the user's Supabase Auth UUID.") from exc
+
+
+def access_audit(state,user,action,detail="",project_id=""):
+    state.setdefault("accessAudit",[]).insert(0,{"id":uid(),"at":timestamp(),"actorId":user["id"],
+        "actorName":user["name"],"role":user["role"],"action":str(action),
+        "detail":str(detail)[:1000],"projectId":project_id})
+    state["accessAudit"]=state["accessAudit"][:1000]
+
+
+def authorize_project(state,user,project_id):
+    p=project_by_id(state,project_id)
+    if not p:
+        raise ValueError("Project unavailable.")
+    if user["role"]=="admin":
+        return p
+    if user["role"]!="employee" or not active(p):
+        raise ValueError("You do not have access to change this project.")
+    if (state.get("authMode")=="managed" or user.get("projectRestricted")) and project_id not in user.get("projectIds",[]):
+        raise ValueError("You are not assigned to this project.")
+    return p
+
+
+def employee_progress(state,project_id,progress,note,actor_id,demo=False):
+    user=_file_actor(state,actor_id,{"employee"},demo)
+    p=authorize_project(state,user,project_id)
+    if not isinstance(progress,int) or not 0<=progress<=100:
+        raise ValueError("Enter progress between 0 and 100%.")
+    if len(str(note))>1000:
+        raise ValueError("Keep the progress note under 1,000 characters.")
+    old=p["progress"]
+    p["progress"]=progress
+    access_audit(state,user,"Project progress updated",f"{old}% → {progress}%. {note}".strip(),project_id)
+    event(state,f"{user['name']} updated {p.get('projectCode','Project')} progress to {progress}%")
+
+
+def employee_task_status(state,project_id,task_id,status,actor_id,demo=False):
+    user=_file_actor(state,actor_id,{"employee"},demo)
+    p=authorize_project(state,user,project_id)
+    task=next((t for t in p["tasks"] if t["id"]==task_id),None)
+    if not task or status not in TASK_STATUSES:
+        raise ValueError("Invalid scheduled task or status.")
+    old=task["status"]
+    task["status"]=status
+    access_audit(state,user,"Task status updated",f"{task['name']}: {old} → {status}",project_id)
+    event(state,f"{user['name']} updated scheduled work · {p.get('projectCode','Project')}")
+
+
+def managed_user(state,identity,method,require_mfa=True):
+    """Authorize only a verified provider identity explicitly linked to a local active account."""
+    if not identity.get("id"):
+        return None
+    u=next((u for u in state.get("users",[]) if u.get("authId")==identity["id"] and u.get("active")),None)
+    if not u:
+        return None
+    if u["role"]=="admin":
+        if method!="email" or not identity.get("emailConfirmed") or not identity.get("passwordAuth") or u.get("email","").lower()!=identity.get("email","").lower():
+            return None
+        if require_mfa and not (identity.get("aal")=="aal2" and identity.get("totpVerified")):
+            return None
+    elif u["role"] in {"employee","client"}:
+        if method!="phone" or not identity.get("phoneConfirmed") or not identity.get("otpAuth") or u.get("phone")!=identity.get("phone"):
+            return None
+    else:
+        return None
+    return u
+
+
+def is_owner_candidate(identity,method,owner_id,owner_email,require_mfa=True):
+    return (method=="email" and identity.get("id")==owner_id and
+            identity.get("email","").lower()==owner_email.lower() and identity.get("emailConfirmed") and
+            identity.get("passwordAuth") and (not require_mfa or (identity.get("aal")=="aal2" and identity.get("totpVerified"))))
+
+
+def bootstrap_owner(state,identity,method,owner_id,owner_email):
+    if not is_owner_candidate(identity,method,owner_id,owner_email):
+        raise ValueError("The configured owner must sign in with verified email, password and authenticator MFA.")
+    existing=next((u for u in state["users"] if u.get("isOwner")),None)
+    if existing:
+        if existing.get("authId")!=owner_id or existing["role"]!="admin" or not existing.get("active"):
+            raise ValueError("Workspace owner is already configured. Use the existing owner account.")
+        return existing
+    linked=next((u for u in state["users"] if u.get("authId")==owner_id),None)
+    legacy=next((u for u in state["users"] if u.get("email","").lower()==owner_email.lower()),None)
+    u=linked or legacy
+    if u:
+        if u["role"]!="admin" or not u.get("active") or (u.get("authId") and u["authId"]!=owner_id):
+            raise ValueError("The configured owner conflicts with an existing account.")
+    else:
+        u={"id":uid(),"name":"Company owner","role":"admin","active":True,"projectIds":[]}
+        state["users"].append(u)
+    state["authMode"]="managed"
+    u.update(authId=owner_id,email=owner_email.lower(),phone="",isOwner=True,projectRestricted=True)
+    u.pop("passwordHash",None)
+    access_audit(state,u,"Owner identity connected")
+    return u
+
+
+def validate_assignments(state,role,project_ids,allow_empty=False):
+    ids=list(dict.fromkeys(project_ids))
+    if role=="admin":
+        return []
+    if (not ids and not allow_empty) or any(not project_by_id(state,x) for x in ids):
+        raise ValueError("Select at least one valid project assignment.")
+    return ids
+
+
+def register_managed_user(state,actor_id,name,role,identity,project_ids,legacy_id=None):
+    actor=_file_actor(state,actor_id,{"admin"})
+    if role not in {"admin","employee","client"} or not str(name).strip() or len(str(name))>150:
+        raise ValueError("Enter a valid name and role.")
+    if role=="admin" and not actor.get("isOwner"):
+        raise ValueError("Only the company owner can add administrators.")
+    aid=canonical_auth_id(identity.get("id"))
+    email=str(identity.get("email") or "").strip().lower()
+    phone=str(identity.get("phone") or "")
+    if role=="admin":
+        if not email or not identity.get("emailConfirmed"):
+            raise ValueError("Verify the administrator's email in Supabase before linking.")
+        phone=""
+    else:
+        phone=canonical_phone(phone,provider=True)
+        email=""
+    assignments=validate_assignments(state,role,project_ids)
+    legacy=next((u for u in state["users"] if u["id"]==legacy_id),None) if legacy_id else None
+    if legacy_id and (not legacy or legacy.get("authId") or legacy["role"]!=role or legacy.get("isOwner")):
+        raise ValueError("The selected legacy account cannot be linked.")
+    for u in state["users"]:
+        if legacy and u["id"]==legacy["id"]:
+            continue
+        if u.get("authId")==aid or (email and u.get("email","").lower()==email) or (phone and u.get("phone")==phone):
+            raise ValueError("That identity is already registered. Edit its existing account.")
+    u=legacy if legacy else {"id":uid(),"active":True}
+    u.update(name=str(name).strip(),role=role,email=email,phone=phone,authId=aid,
+             projectIds=assignments,projectRestricted=True,isOwner=False)
+    u.pop("passwordHash",None)
+    if not legacy:
+        state["users"].append(u)
+    access_audit(state,actor,"Account linked",f"{u['name']} ({role})")
+    return u["id"]
+
+
+def update_managed_user(state,actor_id,target_id,name,project_ids,enabled):
+    actor=_file_actor(state,actor_id,{"admin"})
+    u=next((u for u in state["users"] if u["id"]==target_id and u.get("authId")),None)
+    if not u or u.get("isOwner") or (u["role"]=="admin" and not actor.get("isOwner")) or u["id"]==actor_id:
+        raise ValueError("You cannot change this account.")
+    if not str(name).strip() or len(str(name))>150:
+        raise ValueError("Enter a valid user name.")
+    u["projectIds"]=validate_assignments(state,u["role"],project_ids,allow_empty=True)
+    u["name"]=str(name).strip()
+    u["active"]=bool(enabled)
+    access_audit(state,actor,"Account access updated",f"{u['name']} · {'Active' if enabled else 'Disabled'} · {len(u['projectIds'])} project assignment(s)")
+
+
+def import_business_backup(state,content,actor_id):
+    """First-time, owner-only import. Never import identities or replace live projects."""
+    actor=_file_actor(state,actor_id,{"admin"})
+    if not actor.get("isOwner") or state.get("authMode")!="managed":
+        raise ValueError("Only the verified workspace owner can import business records.")
+    if state["projects"] or state["docs"]:
+        raise ValueError("Import is available only for an empty managed workspace.")
+    source=restore_demo_backup(content)
+    for key in ("company","projects","docs","counters","projectCounters","contractTemplate","events","notifications"):
+        state[key]=deepcopy(source[key])
+    access_audit(state,actor,"Business records imported",f"{len(state['projects'])} projects and {len(state['docs'])} commercial documents")
+    return len(state["projects"])
 
 
 def encoded_state(state):
@@ -1016,6 +1212,7 @@ def restore_demo_backup(content):
         else:state["contractTemplate"]=deepcopy(DEFAULT_CONTRACT_TERMS)
         validate_notification_backup(state)
         state["users"]=[]  # exports never contain credentials
+        state.pop("authMode",None)
         ensure_project_codes(state)
         state["revision"]=int(state.get("revision",0))+1
         encoded_state(state)
@@ -1030,6 +1227,7 @@ class Store:
         self.url = database_url
         self.path = sqlite_path
         self.pg = bool(database_url)
+        self.table = "public.stoneway_workspace" if self.pg else "stoneway_workspace"
         if not self.pg:
             Path(sqlite_path).parent.mkdir(parents=True, exist_ok=True)
 
@@ -1041,25 +1239,45 @@ class Store:
 
     def initialize(self, first_admin_email, first_admin_password, sample=False):
         with self.connect() as con:
-            con.execute("CREATE TABLE IF NOT EXISTS stoneway_workspace (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL)")
-            row = con.execute("SELECT id FROM stoneway_workspace WHERE id=1").fetchone()
+            con.execute(f"CREATE TABLE IF NOT EXISTS {self.table} (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL)")
+            row = con.execute(f"SELECT id FROM {self.table} WHERE id=1").fetchone()
             if row:
                 return
             s = seed() if sample else blank()
             add_user(s, "Stoneway Administrator", first_admin_email, first_admin_password, "admin")
             param = "%s" if self.pg else "?"
-            con.execute(f"INSERT INTO stoneway_workspace(id,revision,payload) VALUES (1,0,{param}) ON CONFLICT(id) DO NOTHING", (encoded_state(s),))
+            con.execute(f"INSERT INTO {self.table}(id,revision,payload) VALUES (1,0,{param}) ON CONFLICT(id) DO NOTHING", (encoded_state(s),))
+
+    def initialize_managed(self):
+        """Preserve the workspace; server-only DB access and no direct Data API access."""
+        if not self.pg:
+            raise ValueError("Secure mode requires a durable PostgreSQL DATABASE_URL.")
+        with self.connect() as con:
+            con.execute("CREATE TABLE IF NOT EXISTS public.stoneway_workspace (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL)")
+            con.execute("ALTER TABLE public.stoneway_workspace ENABLE ROW LEVEL SECURITY")
+            con.execute("REVOKE ALL ON TABLE public.stoneway_workspace FROM PUBLIC")
+            for role in ("anon","authenticated","service_role"):
+                if con.execute("SELECT 1 FROM pg_roles WHERE rolname=%s",(role,)).fetchone():
+                    con.execute(f"REVOKE ALL ON TABLE public.stoneway_workspace FROM {role}")
+                    if con.execute("SELECT has_table_privilege(%s,'public.stoneway_workspace','SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')",(role,)).fetchone()[0]:
+                        raise RuntimeError("An API role still has database privileges; remove inherited grants before enabling secure mode.")
+            row=con.execute("SELECT revision,payload FROM public.stoneway_workspace WHERE id=1 FOR UPDATE").fetchone()
+            if not row:
+                value=blank();value["authMode"]="managed"
+                con.execute("INSERT INTO public.stoneway_workspace(id,revision,payload) VALUES (1,0,%s) ON CONFLICT(id) DO NOTHING",(encoded_state(value),))
+            # For an existing legacy workspace, the secure marker is written
+            # atomically only after the configured owner completes MFA.
 
     def current_revision(self):
         with self.connect() as con:
-            row=con.execute("SELECT revision FROM stoneway_workspace WHERE id=1").fetchone()
+            row=con.execute(f"SELECT revision FROM {self.table} WHERE id=1").fetchone()
             if not row:
                 raise RuntimeError("Workspace has not been initialized.")
             return int(row[0])
 
     def load(self):
         with self.connect() as con:
-            r = con.execute("SELECT payload FROM stoneway_workspace WHERE id=1").fetchone()
+            r = con.execute(f"SELECT payload FROM {self.table} WHERE id=1").fetchone()
         if not r:
             raise RuntimeError("Workspace has not been initialized.")
         return json.loads(r[0])
@@ -1083,7 +1301,7 @@ class Store:
         raw = encoded_state(state)
         param = "%s" if self.pg else "?"
         with self.connect() as con:
-            result = con.execute(f"UPDATE stoneway_workspace SET revision={param}, payload={param} WHERE id=1 AND revision={param}",
+            result = con.execute(f"UPDATE {self.table} SET revision={param}, payload={param} WHERE id=1 AND revision={param}",
                                  (state["revision"], raw, expected_revision))
             if result.rowcount != 1:
                 raise ValueError("Another administrator updated the workspace. Refresh your data and try again.")

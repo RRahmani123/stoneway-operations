@@ -11,7 +11,7 @@ from reportlab.platypus import SimpleDocTemplate, BaseDocTemplate, PageTemplate,
 from reportlab.graphics.shapes import Drawing, Polygon, Rect, String
 from stoneway_data import calc, money, paid, balance, latest, decimal, grouped_work, line_amount, task_amount, deposit_amount
 
-STONEWAY_RELEASE = "10.2"
+STONEWAY_RELEASE = "11.0"
 
 BLUE = "#226eae"
 GREEN = "#81b43b"
