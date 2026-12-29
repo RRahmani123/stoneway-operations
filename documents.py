@@ -1,5 +1,8 @@
 """Blue Stoneway reference layout for browser previews and downloadable PDFs."""
 from html import escape
+from base64 import b64encode
+from pathlib import Path
+from functools import lru_cache
 from io import BytesIO
 from textwrap import dedent
 from datetime import date
@@ -8,15 +11,37 @@ from reportlab.lib.enums import TA_LEFT, TA_RIGHT
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import SimpleDocTemplate, BaseDocTemplate, PageTemplate, Frame, Table, TableStyle, Paragraph, Spacer, KeepTogether, PageBreak
-from reportlab.graphics.shapes import Drawing, Polygon, Rect, String
+from reportlab.platypus import Image as PDFImage
+from reportlab.lib.utils import ImageReader
 from stoneway_data import calc, money, paid, balance, latest, decimal, grouped_work, line_amount, task_amount, deposit_amount
 
-STONEWAY_RELEASE = "11.0"
+STONEWAY_RELEASE = "11.2"
 
 BLUE = "#226eae"
 GREEN = "#81b43b"
 BORDER = "#5d6670"
 TITLE = {"Quote": "Quotation", "Contract": "Contract Agreement", "Invoice": "Invoice"}
+
+LOGO_PATH = Path(__file__).resolve().with_name("stoneway_logo.jpg")
+
+
+@lru_cache(maxsize=1)
+def logo_bytes():
+    """Original supplied image; no generated geometry or recoloring."""
+    return LOGO_PATH.read_bytes()
+
+
+@lru_cache(maxsize=1)
+def logo_html():
+    encoded=b64encode(logo_bytes()).decode("ascii")
+    return '<div class="sw-wordmark"><img class="sw-brand-logo" src="data:image/jpeg;base64,'+encoded+'" alt="Stoneway Landscape &amp; Renovation" style="display:block;width:100%;height:auto;object-fit:contain;margin:0 auto" /></div>'
+
+
+def _pdf_logo(width=282):
+    data=logo_bytes()
+    w,h=ImageReader(BytesIO(data)).getSize()
+    return PDFImage(BytesIO(data),width=width,height=width*h/w,hAlign="CENTER")
+
 
 
 def e(x):
@@ -157,14 +182,7 @@ def _quote_layout(doc, v, rev):
                                             ("VALIGN", (0,0), (-1,-1), "BOTTOM")]))
         return t
 
-    logo = Drawing(282,134)
-    logo.add(Polygon([15,57,14,73,25,92,46,106,68,117,85,134,82,111,65,86,36,70],fillColor=green,strokeColor=None))
-    logo.add(Polygon([16,57,30,82,55,102,85,134,63,95,42,79],fillColor=colors.white,strokeColor=None))
-    logo.add(Polygon([43,61,62,88,114,88,91,61],fillColor=green,strokeColor=None))
-    logo.add(Polygon([102,61,140,92,179,61,160,61,140,78,120,61],fillColor=green,strokeColor=None))
-    logo.add(Rect(136,61,10,12,fillColor=green,strokeColor=None))
-    logo.add(String(140,26,"STONEWAY",fontName="Helvetica-Bold",fontSize=36,fillColor=green,textAnchor="middle"))
-    logo.add(String(140,8,"LANDSCAPE & RENOVATION",fontName="Helvetica-Bold",fontSize=12,fillColor=colors.HexColor("#15212a"),textAnchor="middle"))
+    logo=_pdf_logo()
     left=[table(detail_rows(doc,v,rev),[112,126]),Spacer(1,6),p("RECIPIENT",bold),Spacer(1,3),
           table(recipient_rows(v),[72,166])]
     top=Table([[left,logo]],colWidths=[250,300],hAlign="LEFT")
@@ -443,7 +461,7 @@ def _quote_html(doc,v,rev):
         if index==1:
             heading+=f'''<div class="sw-paper-top"><div>{html_table(detail_rows(doc,v,rev))}
             <div class="sw-recipient">RECIPIENT</div>{html_table(recipient_rows(v),"recipient")}</div>
-            <div class="sw-wordmark"><div class="sw-mark"><i></i><b></b><em></em></div><strong>STONEWAY</strong><small>LANDSCAPE &amp; RENOVATION</small></div></div>'''
+            {logo_html()}</div>'''
         else:
             heading+=f'<div style="font-size:12px;margin:0 0 12px"><b>{e(doc.get("projectCode") or "—")} | {e(kind)} {e(doc["number"])} | Revision R{rev:02d} | {e(v.get("client"))}</b><div>{e(v.get("title"))}</div></div>'
         rows=[]
@@ -522,7 +540,7 @@ def html_preview(doc, v, rev):
       <div class="sw-paper-heading"><span>{e(company.get("name","Stoneway Landscaping & Renovation"))}</span><strong>{TITLE[doc["type"]]}</strong></div>
       <div class="sw-paper-top"><div>{html_table(detail_rows(doc,v,rev))}
       <div class="sw-recipient">RECIPIENT</div>{html_table(recipient_rows(v),"recipient")}</div>
-      <div class="sw-wordmark"><div class="sw-mark"><i></i><b></b><em></em></div><strong>STONEWAY</strong><small>LANDSCAPE &amp; RENOVATION</small></div></div>
+      {logo_html()}</div>
       <table class="sw-doc-table sw-items"><thead><tr><th>Descriptions</th><th>Qty</th><th>Price</th><th>Total</th></tr></thead><tbody>{rows}</tbody></table>
       <div class="sw-paper-summary"><div><b>Note to Client</b><div class="sw-note">{e(v.get("notes",""))}</div></div>{html_table(total_rows(v),"totals")}</div>
       <div class="sw-paper-foot"><div><div class="sw-blue-title">Company Details</div>{html_table(co,"foot")}</div><div><div class="sw-blue-title">Payment Details</div>{html_table(pay,"foot")}</div></div>
@@ -568,14 +586,7 @@ def pdf_bytes(doc, v, rev):
     head=Table([[p(company.get("name","Stoneway Landscaping & Renovation"),heading),p(TITLE[doc["type"]],hright)]],colWidths=[330,220])
     head.setStyle(TableStyle([("LINEBELOW",(0,0),(-1,-1),1.6,colors.black),("LEFTPADDING",(0,0),(-1,-1),0),("RIGHTPADDING",(0,0),(-1,-1),0),("BOTTOMPADDING",(0,0),(-1,-1),6),("VALIGN",(0,0),(-1,-1),"BOTTOM")]))
     story.extend([head,Spacer(1,10)])
-    logo=Drawing(282,134)
-    logo.add(Polygon([15,57,14,73,25,92,46,106,68,117,85,134,82,111,65,86,36,70],fillColor=green,strokeColor=None))
-    logo.add(Polygon([16,57,30,82,55,102,85,134,63,95,42,79],fillColor=colors.white,strokeColor=None))
-    logo.add(Polygon([43,61,62,88,114,88,91,61],fillColor=green,strokeColor=None))
-    logo.add(Polygon([102,61,140,92,179,61,160,61,140,78,120,61],fillColor=green,strokeColor=None))
-    logo.add(Rect(136,61,10,12,fillColor=green,strokeColor=None))
-    logo.add(String(140,26,"STONEWAY",fontName="Helvetica-Bold",fontSize=36,fillColor=green,textAnchor="middle"))
-    logo.add(String(140,8,"LANDSCAPE & RENOVATION",fontName="Helvetica-Bold",fontSize=12,fillColor=colors.HexColor("#15212a"),textAnchor="middle"))
+    logo=_pdf_logo()
     left=[tbl(detail_rows(doc,v,rev),[100,138]),Spacer(1,6),p("RECIPIENT",bold),Spacer(1,3),tbl(recipient_rows(v),[72,166])]
     top=Table([[left,logo]],colWidths=[250,300],hAlign="LEFT")
     top.setStyle(TableStyle([("VALIGN",(0,0),(-1,-1),"MIDDLE"),("LEFTPADDING",(0,0),(-1,-1),0),("RIGHTPADDING",(0,0),(-1,-1),0),("TOPPADDING",(0,0),(-1,-1),0),("BOTTOMPADDING",(0,0),(-1,-1),0)]))

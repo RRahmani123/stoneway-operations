@@ -12,15 +12,16 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-APP_RELEASE = "11.1"
+APP_RELEASE = "11.2"
 
-st.set_page_config(page_title="Stoneway Operations", page_icon="🌿", layout="wide", initial_sidebar_state="expanded")
+_logo_asset=Path(__file__).resolve().with_name("stoneway_logo.jpg")
+st.set_page_config(page_title="Stoneway Operations", page_icon=str(_logo_asset) if _logo_asset.is_file() else "🌿", layout="wide", initial_sidebar_state="expanded")
 
 
 def deployment_mismatch(filename):
     # Stop before reading or changing workspace data if the code bundle is mixed.
     st.error(f"Stoneway V{APP_RELEASE}: incompatible or missing {filename}.")
-    st.write("Upload app.py, stoneway_data.py and managed_auth.py from the V11.1 update ZIP to the root of your existing V11 repository. Retain V11.0 documents.py and requirements.txt. Do not upload the ZIP itself or create an extra folder.")
+    st.write("Upload app.py, documents.py, managed_auth.py and stoneway_logo.jpg from the V11.2 update ZIP to the root of your V11.1 repository. Retain V11.1 stoneway_data.py and V11.0 requirements.txt. Do not upload the ZIP itself or create an extra folder.")
     st.write("After Streamlit finishes updating, reboot the app if the message remains. If using demo mode, export your workspace backup before rebooting when possible.")
     st.stop()
 
@@ -32,7 +33,7 @@ except ModuleNotFoundError as exc:
         raise
     deployment_mismatch("stoneway_data.py")
 
-if getattr(M,"STONEWAY_RELEASE",None)!=APP_RELEASE or not all(
+if getattr(M,"STONEWAY_RELEASE",None)!="11.1" or not all(
         callable(getattr(M,name,None)) for name in ("editor_work","grouped_work","line_amount","task_amount","deposit_amount","normalize_deposit")) or not getattr(M,"WORK_UNITS",None):
     deployment_mismatch("stoneway_data.py")
 
@@ -45,10 +46,12 @@ except ModuleNotFoundError as exc:
 except ImportError:
     deployment_mismatch("documents.py")
 
-if getattr(D,"STONEWAY_RELEASE",None)!="11.0" or not all(
-        callable(getattr(D,name,None)) for name in ("html_preview","pdf_bytes","pretty_date")) or not getattr(D,"TITLE",None):
+if getattr(D,"STONEWAY_RELEASE",None)!=APP_RELEASE or not all(
+        callable(getattr(D,name,None)) for name in ("html_preview","pdf_bytes","pretty_date","logo_bytes","logo_html")) or not getattr(D,"TITLE",None):
     deployment_mismatch("documents.py")
 
+if not D.LOGO_PATH.is_file():
+    deployment_mismatch("stoneway_logo.jpg")
 html_preview,pdf_bytes,TITLE,pretty_date=D.html_preview,D.pdf_bytes,D.TITLE,D.pretty_date
 try:
     import managed_auth as A
@@ -82,14 +85,8 @@ st.markdown("""<style>
 .sw-paper .sw-doc-table th{width:37%;background:#226eae;color:#fff;font-weight:600;text-align:left}
 .sw-paper .sw-doc-table.recipient td{background:#f0f6fb}
 .sw-recipient{font-size:12px;font-weight:700;margin:12px 0 3px}
-.sw-wordmark{text-align:center;color:#81b43b;min-width:0}
-.sw-wordmark strong{font-size:clamp(20px,4.2vw,46px);letter-spacing:2px;line-height:1.0;display:block}
-.sw-wordmark small{display:block;font-size:10px;font-weight:700;letter-spacing:1px;color:#272e29;margin-top:5px}
-.sw-mark{width:175px;max-width:100%;height:76px;position:relative;margin:0 auto 5px}
-.sw-mark i,.sw-mark b,.sw-mark em{position:absolute;display:block;background:#81b43b}
-.sw-mark i{width:70%;height:100%;left:0;top:0;clip-path:polygon(73% 0,65% 30%,50% 53%,34% 65%,16% 78%,4% 97%,0 72%,9% 52%,27% 36%,47% 23%)}
-.sw-mark b{height:32%;width:43%;left:25%;bottom:4%;transform:skewX(-36deg)}
-.sw-mark em{height:36%;width:37%;left:64%;bottom:1%;clip-path:polygon(0 92%,50% 0%,100% 92%,79% 92%,50% 35%,21% 92%)}
+.sw-wordmark{text-align:center;min-width:0}
+.sw-brand-logo{display:block;width:100%;height:auto;max-width:440px;object-fit:contain;margin:0 auto}
 .sw-paper .sw-items th,.sw-paper .sw-items td{padding:7px 6px;vertical-align:top;white-space:pre-wrap}
 .sw-paper .sw-items th:first-child{width:52%}.sw-paper .sw-items th:nth-child(2){width:10%}.sw-paper .sw-items th:nth-child(3),.sw-paper .sw-items th:nth-child(4){width:19%}
 .sw-paper .sw-items th:not(:first-child),.sw-paper .sw-items td.num{text-align:right;white-space:nowrap}
@@ -174,6 +171,7 @@ elif SHARED:
         st.stop()
     current_user = next((u for u in raw_state["users"] if u["id"] == SS.get("user_id") and u["active"]), None)
     if not current_user:
+        st.image(D.logo_bytes(),width=320)
         st.markdown("### Stoneway Operations")
         st.header("Sign in")
         st.caption("Employee, administrator and assigned client access.")
@@ -343,8 +341,8 @@ def new_quote(project_id=None):
     go("Quotes", editing={"kind":"Quote","id":None,"project":project_id}, editor_nonce=M.uid())
 
 # Side navigation
-st.sidebar.markdown("## 🟩 Stoneway")
-st.sidebar.caption(f"LANDSCAPING & RENOVATION · V{APP_RELEASE}")
+st.sidebar.image(D.logo_bytes(),width="stretch")
+st.sidebar.caption(f"Operations · V{APP_RELEASE}")
 if not SHARED:
     st.sidebar.info("Demo · Sample data only")
 else:

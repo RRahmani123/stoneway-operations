@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from urllib.parse import urlparse
 import stoneway_data as M
 
-STONEWAY_RELEASE="11.1"
+STONEWAY_RELEASE="11.2"
 
 
 class ManagedAuth:
@@ -135,6 +135,7 @@ def managed_sign_in(store,state,auth,owner_id,owner_email):
     import time
     import streamlit as st
     from io import BytesIO
+    from documents import logo_bytes
     ss=st.session_state
 
     def failed():
@@ -155,6 +156,7 @@ def managed_sign_in(store,state,auth,owner_id,owner_email):
         st.rerun()
 
     if "sw_tokens" not in ss:
+        st.image(logo_bytes(),width=320)
         st.title("Stoneway Operations")
         st.caption("Sign in with your registered account.")
         if ss.pop("sw_password_changed",False):
@@ -243,6 +245,7 @@ def managed_sign_in(store,state,auth,owner_id,owner_email):
         st.stop()
     admin=bool(candidate or (user and user["role"]=="admin"))
     if admin and not (identity.get("aal")=="aal2" and identity.get("totpVerified")):
+        st.image(logo_bytes(),width=320)
         st.title("Administrator verification")
         if st.button("Cancel and sign out"):
             clear_auth(auth,ss);st.rerun()
