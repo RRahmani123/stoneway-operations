@@ -36,6 +36,7 @@ DOCUMENT_FILE_MIMES = {
     "png": "image/png",
     "webp": "image/webp",
 }
+WORK_UNITS = ["Lump sum","each","sq. ft.","linear ft.","hours","days","sq. m.","m","cu. ft.","cu. yd.","cu. m.","lot"]
 DOCUMENT_CATEGORIES = ["Agreement / contract", "Quote / estimate", "Invoice / receipt", "Permit / approval", "Design / specification", "Other"]
 FILE_MAX = 3 * 1024 * 1024
 WORKSPACE_MAX = 28 * 1024 * 1024
@@ -139,8 +140,38 @@ def money(value):
     return f"${cents(value):,.2f}"
 
 
+def line_amount(item):
+    return cents(decimal(item["qty"]) * decimal(item["price"]))
+
+
+def task_amount(items):
+    return sum((line_amount(item) for item in items),Decimal("0.00"))
+
+
+def grouped_work(version):
+    """Return normalized task/item pairs; legacy revisions retain flat rows."""
+    if "workTasks" not in version:
+        return None
+    items_by_task={t["id"]:[] for t in version["workTasks"]}
+    for item in version["items"]:
+        if item.get("taskId") in items_by_task:
+            items_by_task[item["taskId"]].append(item)
+    return [(task,items_by_task[task["id"]]) for task in version["workTasks"]]
+
+
+def editor_work(version, new=False):
+    """Build a fresh editor model without changing the original document."""
+    grouped=grouped_work(version)
+    if grouped is not None:
+        return [{"id":task["id"],"title":task["title"],"showPrices":task.get("showPrices",True),
+                 "items":[{"id":uid(),**deepcopy(item),"unit":item.get("unit","Lump sum")} for item in items]}
+                for task,items in grouped]
+    return [{"id":uid(),"title":"" if new else "Scope of work","showPrices":True,
+             "items":[{"id":uid(),**deepcopy(item),"unit":item.get("unit","Lump sum")} for item in version["items"]]}]
+
+
 def calc(version):
-    subtotal = sum((cents(decimal(i["qty"]) * decimal(i["price"])) for i in version["items"]), Decimal("0.00"))
+    subtotal = task_amount(version["items"])
     discount = min(subtotal, max(Decimal("0"), cents(version.get("discount"))))
     taxable = subtotal - discount
     tax = cents(taxable * decimal(version.get("tax")) / Decimal(100))
@@ -364,6 +395,30 @@ def validate_version(v):
     for item in v["items"]:
         if not str(item.get("desc", "")).strip() or decimal(item["qty"]) <= 0 or decimal(item["price"]) < 0:
             raise ValueError("Every line item needs a description, positive quantity and non-negative price.")
+    if "workTasks" in v:
+        tasks=v["workTasks"]
+        if not isinstance(tasks,list) or not tasks:
+            raise ValueError("Add at least one main task.")
+        task_ids=set()
+        for task in tasks:
+            if not isinstance(task,dict) or not isinstance(task.get("id"),str) or not task["id"] or task["id"] in task_ids:
+                raise ValueError("Invalid or duplicate task ID.")
+            if not isinstance(task.get("title"),str) or not task["title"].strip() or len(task["title"])>200:
+                raise ValueError("Enter a main task name (up to 200 characters).")
+            if not isinstance(task.get("showPrices"),bool):
+                raise ValueError("Select whether to show subtask prices.")
+            task_ids.add(task["id"])
+        used=set()
+        for item in v["items"]:
+            if not isinstance(item.get("taskId"),str) or item["taskId"] not in task_ids:
+                raise ValueError("Each subtask must belong to a main task.")
+            if not isinstance(item.get("unit"),str) or item["unit"] not in WORK_UNITS:
+                raise ValueError("Select a valid unit for each subtask.")
+            used.add(item["taskId"])
+        if used!=task_ids:
+            raise ValueError("Every main task needs at least one subtask.")
+    elif any("taskId" in item for item in v["items"]):
+        raise ValueError("Subtasks require main tasks.")
     if not 0 <= decimal(v.get("tax")) <= 100:
         raise ValueError("HST must be between 0 and 100%.")
     p = calc(v)

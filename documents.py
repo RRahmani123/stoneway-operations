@@ -7,9 +7,9 @@ from reportlab.lib import colors
 from reportlab.lib.enums import TA_LEFT, TA_RIGHT
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import ParagraphStyle
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, KeepTogether, PageBreak
+from reportlab.platypus import SimpleDocTemplate, BaseDocTemplate, PageTemplate, Frame, Table, TableStyle, Paragraph, Spacer, KeepTogether, PageBreak
 from reportlab.graphics.shapes import Drawing, Polygon, Rect, String
-from stoneway_data import calc, money, paid, balance, latest, decimal
+from stoneway_data import calc, money, paid, balance, latest, decimal, grouped_work, line_amount, task_amount
 
 BLUE = "#226eae"
 GREEN = "#81b43b"
@@ -99,8 +99,8 @@ def agreement_page_html(doc, v, rev):
     </article>"""
 
 
-# Quote-only pagination. Both the browser preview and PDF use the same measured
-# page plan; contracts and invoices continue to use their existing templates.
+# Measured commercial pagination shared by quotations and grouped schedules.
+# Legacy contracts and invoices retain their original flat layout.
 QUOTE_WIDTH = 550
 QUOTE_TOP = 764
 QUOTE_BOTTOM = 50
@@ -109,6 +109,8 @@ QUOTE_HEIGHT = QUOTE_TOP - QUOTE_BOTTOM
 
 def _quote_layout(doc, v, rev):
     company = v.get("company") or {}
+    grouped=grouped_work(v)
+    kind=doc["type"]
     blue, green, edge = colors.HexColor(BLUE), colors.HexColor(GREEN), colors.HexColor(BORDER)
     normal = ParagraphStyle("Quote normal", fontName="Helvetica", fontSize=9.1, leading=11.5,
                             textColor=colors.HexColor("#15212a"), splitLongWords=True)
@@ -142,7 +144,7 @@ def _quote_layout(doc, v, rev):
     no_padding = [("LEFTPADDING", (0,0), (-1,-1), 0), ("RIGHTPADDING", (0,0), (-1,-1), 0),
                   ("TOPPADDING", (0,0), (-1,-1), 0), ("BOTTOMPADDING", (0,0), (-1,-1), 0)]
     def head(continued):
-        label = "Quotation (continued)" if continued else "Quotation"
+        label = TITLE[kind]+(" (continued)" if continued else "")
         t = Table([[p(company.get("name", "Stoneway Landscaping & Renovation"), heading), p(label, hright)]],
                   colWidths=[320,230])
         t.setStyle(TableStyle(no_padding + [("LINEBELOW", (0,0), (-1,-1), 1.6, colors.black),
@@ -163,26 +165,46 @@ def _quote_layout(doc, v, rev):
     top=Table([[left,logo]],colWidths=[250,300],hAlign="LEFT")
     top.setStyle(TableStyle(no_padding + [("VALIGN",(0,0),(-1,-1),"MIDDLE")]))
     first_head=[head(False),Spacer(1,10),top,Spacer(1,10)]
-    reference = f"{doc.get('projectCode') or '—'} | Quote {doc['number']} | Revision R{rev:02d} | {v.get('client','')}"
+    reference = f"{doc.get('projectCode') or '—'} | {kind} {doc['number']} | Revision R{rev:02d} | {v.get('client','')}"
     later_head=[head(True),Spacer(1,8),p(reference,bold),Spacer(1,3),p(v.get("title")),Spacer(1,12)]
+
+    bold_right=ParagraphStyle("Task subtotal",parent=bold,alignment=TA_RIGHT,textColor=blue)
+    task_style=ParagraphStyle("Task title",parent=bold,textColor=blue)
+    child_style=ParagraphStyle("Subtask description",parent=normal,leftIndent=7)
 
     def row_values(row):
         if row.get("blank"):
-            return ["","","",""]
+            return [""]*(5 if grouped is not None else 4)
+        if row.get("kind")=="task":
+            return [p(row["code"],task_style),p(row["desc"],task_style),"","",
+                    p(money(row["amount"]),bold_right) if row.get("amount") is not None else ""]
         desc = ("(continued) " if row.get("continued") else "") + row["desc"]
+        if grouped is not None:
+            if row.get("continued"):
+                return [p(row["code"]),p(desc,child_style),"","",""]
+            qty=f"{format(float(row['qty']),'g')}\n{row['unit']}"
+            return [p(row["code"]),p(desc,child_style),p(qty,right),
+                    "" if row["hide"] else p(money(row["price"]),right),
+                    "" if row["hide"] else p(money(line_amount(row)),right)]
         if row.get("continued"):
             return [p(desc), "", "", ""]
         return [p(desc),p(format(float(row["qty"]),"g"),right),p(money(row["price"]),right),
-                p(money(decimal(row["qty"])*decimal(row["price"])),right)]
+                p(money(line_amount(row)),right)]
 
     def item_table(rows):
-        data=[[p("Descriptions",white),p("Qty",white),p("Price",white),p("Total",white)]]
+        labels=["Item","Description of work","Qty / unit","Unit price","Total"] if grouped is not None else ["Descriptions","Qty","Price","Total"]
+        data=[[p(label,white) for label in labels]]
         data.extend(row_values(row) for row in rows)
-        t=Table(data,colWidths=[286,56,104,104],repeatRows=1,hAlign="LEFT")
-        t.setStyle(TableStyle([("GRID",(0,0),(-1,-1),.55,edge),("BACKGROUND",(0,0),(-1,0),blue),
-                               ("VALIGN",(0,0),(-1,-1),"TOP"),("LEFTPADDING",(0,0),(-1,-1),5),
-                               ("RIGHTPADDING",(0,0),(-1,-1),5),("TOPPADDING",(0,0),(-1,-1),5),
-                               ("BOTTOMPADDING",(0,0),(-1,-1),5)]))
+        widths=[43,242,76,91,98] if grouped is not None else [286,56,104,104]
+        t=Table(data,colWidths=widths,repeatRows=1,hAlign="LEFT")
+        style=[("GRID",(0,0),(-1,-1),.55,edge),("BACKGROUND",(0,0),(-1,0),blue),
+               ("VALIGN",(0,0),(-1,-1),"TOP"),("LEFTPADDING",(0,0),(-1,-1),5),
+               ("RIGHTPADDING",(0,0),(-1,-1),5),("TOPPADDING",(0,0),(-1,-1),5),
+               ("BOTTOMPADDING",(0,0),(-1,-1),5)]
+        for i,row in enumerate(rows,1):
+            if row.get("kind")=="task":
+                style.extend([("SPAN",(1,i),(3,i)),("BACKGROUND",(0,i),(-1,i),colors.HexColor("#e7f1fb"))])
+        t.setStyle(TableStyle(style))
         return t
 
     header_height=height([item_table([])])
@@ -254,30 +276,80 @@ def _quote_layout(doc, v, rev):
 
     # Fill each page with whole rows first; split only a row too tall to fit on
     # an otherwise empty continuation page. Money appears on its first fragment.
-    for item in v.get("items",[]):
-        row={"desc":str(item.get("desc","")),"qty":item["qty"],"price":item["price"],"continued":False}
-        while True:
-            rh=row_height(row)
-            if rh<=room_for_row(page)+.001:
-                add_row(page,row)
-                break
-            if rh<=later_capacity-header_height+.001:
+    if grouped is None:
+        for item in v.get("items",[]):
+            row={"desc":str(item.get("desc","")),"qty":item["qty"],"price":item["price"],"continued":False}
+            while True:
+                rh=row_height(row)
+                if rh<=room_for_row(page)+.001:
+                    add_row(page,row)
+                    break
+                if rh<=later_capacity-header_height+.001:
+                    page=new_page()
+                    add_row(page,row)
+                    break
+                def measure(text):
+                    return row_height({**row,"desc":text})
+                prefix,rest=fit_prefix(row["desc"],measure,room_for_row(page))
+                if not prefix:
+                    if not page["rows"] and page is not pages[0]:
+                        raise ValueError("A quotation line cannot fit on the page.")
+                    page=new_page()
+                    continue
+                add_row(page,{**row,"desc":prefix})
+                if not rest:
+                    break
+                row={**row,"desc":rest,"continued":True}
                 page=new_page()
-                add_row(page,row)
-                break
-            def measure(text):
-                return row_height({**row,"desc":text})
-            prefix,rest=fit_prefix(row["desc"],measure,room_for_row(page))
-            if not prefix:
-                if not page["rows"] and page is not pages[0]:
-                    raise ValueError("A quotation line cannot fit on the page.")
-                page=new_page()
-                continue
-            add_row(page,{**row,"desc":prefix})
-            if not rest:
-                break
-            row={**row,"desc":rest,"continued":True}
-            page=new_page()
+    else:
+        # Keep a main task heading with at least one subtask fragment. Repeat
+        # the task heading without its subtotal on continuation pages.
+        for task_index,(task,children) in enumerate(grouped,1):
+            task_code=f"{task_index:02d}"
+            title=task["title"] or "Untitled task"
+            amount=task_amount(children)
+            started=False
+            def task_header(continued):
+                return {"kind":"task","code":task_code,"desc":title+(" (continued)" if continued else ""),
+                        "amount":None if continued else amount,"taskId":task["id"]}
+            for child_index,item in enumerate(children,1):
+                row={"kind":"subtask","code":f"{task_index}.{child_index}","taskId":task["id"],
+                     "desc":str(item.get("desc","")),"qty":item["qty"],"price":item["price"],
+                     "unit":item.get("unit","Lump sum"),"hide":not task.get("showPrices",True),"continued":False,
+                     "taskTitle":title,"taskCode":task_code}
+                while True:
+                    needs_heading=not page["rows"] or page["rows"][-1].get("taskId")!=task["id"]
+                    heading_row=task_header(started) if needs_heading else None
+                    heading_height=row_height(heading_row) if heading_row else 0
+                    available=room_for_row(page)-heading_height
+                    rh=row_height(row)
+                    if rh<=available+.001:
+                        if heading_row:
+                            add_row(page,heading_row)
+                        add_row(page,row)
+                        started=True
+                        break
+                    next_heading=task_header(started)
+                    later_room=later_capacity-header_height-row_height(next_heading)
+                    if rh<=later_room+.001 and page["rows"]:
+                        page=new_page()
+                        continue
+                    # Split oversized descriptions at word boundaries; price and
+                    # quantity appear only on the first fragment.
+                    prefix,rest=fit_prefix(row["desc"],lambda text:row_height({**row,"desc":text}),available)
+                    if not prefix:
+                        if not page["rows"] and page is not pages[0]:
+                            raise ValueError("A subtask cannot fit on the page.")
+                        page=new_page()
+                        continue
+                    if heading_row:
+                        add_row(page,heading_row)
+                    add_row(page,{**row,"desc":prefix})
+                    started=True
+                    if not rest:
+                        break
+                    row={**row,"desc":rest,"continued":True}
+                    page=new_page()
 
     notes=str(v.get("notes") or "")
     continued=False
@@ -301,7 +373,21 @@ def _quote_layout(doc, v, rev):
         # Keep the last priced row with the summary where possible; do not
         # remove a row from a page if that would produce an empty continuation.
         last=page["rows"][-1] if len(page["rows"])>1 else None
-        if last and header_height+row_height(last)+final_height<=later_capacity+.001:
+        if grouped is not None:
+            # Move the final subtask with a repeated heading only if its
+            # prior heading still has at least one other subtask on that page.
+            same=[r for r in page["rows"] if r.get("taskId")==last.get("taskId") and r.get("kind")=="subtask"] if last else []
+            repeat={"kind":"task","code":last["taskCode"],"desc":last["taskTitle"]+" (continued)",
+                    "amount":None,"taskId":last["taskId"]} if last and last.get("kind")=="subtask" else None
+            if repeat and len(same)>1 and header_height+row_height(repeat)+row_height(last)+final_height<=later_capacity+.001:
+                page["rows"].pop()
+                page["row_height"]-=row_height(last)
+                page=new_page()
+                add_row(page,repeat)
+                add_row(page,last)
+            else:
+                page=new_page()
+        elif last and header_height+row_height(last)+final_height<=later_capacity+.001:
             page["rows"].pop()
             page["row_height"]-=row_height(last)
             page=new_page()
@@ -311,7 +397,7 @@ def _quote_layout(doc, v, rev):
 
     # Preserve the familiar seven-row minimum on short one-page quotes, but
     # never create an extra page just to show empty lines.
-    if len(pages)==1:
+    if len(pages)==1 and grouped is None:
         for _ in range(max(0,7-len(page["rows"]))):
             blank={"blank":True}
             extra=row_height(blank)+(0 if page["rows"] else header_height)
@@ -340,28 +426,43 @@ def _quote_layout(doc, v, rev):
 
 def _quote_html(doc,v,rev):
     pages=_quote_layout(doc,v,rev)
+    grouped="workTasks" in v
+    kind=doc["type"]
     company=v.get("company") or {}
     co,pay=footer_rows(doc,v,rev,company)
     name=e(company.get("name","Stoneway Landscaping & Renovation"))
     result=[]
     for index,page in enumerate(pages,1):
-        title="Quotation" if index==1 else "Quotation (continued)"
+        title=TITLE[kind]+(" (continued)" if index>1 else "")
         heading=f'<div class="sw-paper-heading"><span>{name}</span><strong>{title}</strong></div>'
         if index==1:
             heading+=f'''<div class="sw-paper-top"><div>{html_table(detail_rows(doc,v,rev))}
             <div class="sw-recipient">RECIPIENT</div>{html_table(recipient_rows(v),"recipient")}</div>
             <div class="sw-wordmark"><div class="sw-mark"><i></i><b></b><em></em></div><strong>STONEWAY</strong><small>LANDSCAPE &amp; RENOVATION</small></div></div>'''
         else:
-            heading+=f'<div style="font-size:12px;margin:0 0 12px"><b>{e(doc.get("projectCode") or "—")} | Quote {e(doc["number"])} | Revision R{rev:02d} | {e(v.get("client"))}</b><div>{e(v.get("title"))}</div></div>'
+            heading+=f'<div style="font-size:12px;margin:0 0 12px"><b>{e(doc.get("projectCode") or "—")} | {e(kind)} {e(doc["number"])} | Revision R{rev:02d} | {e(v.get("client"))}</b><div>{e(v.get("title"))}</div></div>'
         rows=[]
         for row in page["rows"]:
             if row.get("blank"):
                 rows.append('<tr class="blank"><td>&nbsp;</td><td></td><td></td><td></td></tr>')
+            elif row.get("kind")=="task":
+                total=money(row["amount"]) if row.get("amount") is not None else ""
+                rows.append(f'<tr class="sw-task-row"><td>{e(row["code"])}</td><td colspan="3">{e(row["desc"])}</td><td class="num">{total}</td></tr>')
+            elif grouped:
+                if row.get("continued"):
+                    rows.append(f'<tr class="sw-subtask-row"><td>{e(row["code"])}</td><td>(continued) {e(row["desc"])}</td><td></td><td></td><td></td></tr>')
+                else:
+                    price="" if row["hide"] else money(row["price"])
+                    total="" if row["hide"] else money(line_amount(row))
+                    rows.append(f'<tr class="sw-subtask-row"><td>{e(row["code"])}</td><td>{e(row["desc"])}</td><td class="num">{e(format(float(row["qty"]),"g"))}<div class="sw-unit">{e(row["unit"])}</div></td><td class="num">{price}</td><td class="num">{total}</td></tr>')
             elif row.get("continued"):
                 rows.append(f'<tr><td>(continued) {e(row["desc"])}</td><td></td><td></td><td></td></tr>')
             else:
-                rows.append(f'<tr><td>{e(row["desc"])}</td><td class="num">{e(format(float(row["qty"]),"g"))}</td><td class="num">{money(row["price"])}</td><td class="num">{money(decimal(row["qty"])*decimal(row["price"]))}</td></tr>')
-        item_html=('<table class="sw-doc-table sw-items"><thead><tr><th>Descriptions</th><th>Qty</th><th>Price</th><th>Total</th></tr></thead><tbody>'+"".join(rows)+'</tbody></table>') if rows else ""
+                rows.append(f'<tr><td>{e(row["desc"])}</td><td class="num">{e(format(float(row["qty"]),"g"))}</td><td class="num">{money(row["price"])}</td><td class="num">{money(line_amount(row))}</td></tr>')
+        headings=["Item","Description of work","Qty / unit","Unit price","Total"] if grouped else ["Descriptions","Qty","Price","Total"]
+        klass="sw-doc-table sw-items"+(" sw-grouped" if grouped else "")
+        item_html=(f'<table class="{klass}"><thead><tr>'+"".join(f'<th>{h}</th>' for h in headings)+'</tr></thead><tbody>'+"".join(rows)+'</tbody></table>') if rows else ""
+
         extra=""
         if page["note"] is not None:
             note_label="Note to Client (continued)" if page["note_continued"] else "Note to Client"
@@ -373,7 +474,7 @@ def _quote_html(doc,v,rev):
                 extra=f'<div style="margin-top:13px">{note}</div>'
         cont="Continued on next page" if index<len(pages) else ""
         footer=f'''<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;border-top:1px solid #5d6670;margin-top:22px;padding-top:7px;font-size:10px;color:#5d6670">
-        <span>{e(doc.get("projectCode") or "—")} | {e(doc["number"])} | R{rev:02d} | Quotation</span><span>{cont}</span><span>Page {index} of {len(pages)}</span></div>'''
+        <span>{e(doc.get("projectCode") or "—")} | {e(doc["number"])} | R{rev:02d} | {e(TITLE[kind])}</span><span>{cont}</span><span>{("Commercial schedule · " if kind=="Contract" else "")}Page {index} of {len(pages)}</span></div>'''
         result.append(f'<article class="sw-paper">{heading}{item_html}{extra}{footer}</article>')
     return "".join(result)
 
@@ -404,8 +505,8 @@ def _quote_pdf(doc,v,rev):
 
 
 def html_preview(doc, v, rev):
-    if doc['type']=='Quote':
-        return _quote_html(doc,v,rev)
+    if doc["type"]=="Quote" or "workTasks" in v:
+        return _quote_html(doc,v,rev)+(agreement_page_html(doc,v,rev) if doc["type"]=="Contract" else "")
     company = v.get("company") or {}
     co, pay = footer_rows(doc, v, rev, company)
     rows = "".join(f'<tr><td>{e(x["desc"])}</td><td class="num">{e(format(float(x["qty"]), "g"))}</td><td class="num">{money(x["price"])}</td><td class="num">{money(decimal(x["qty"])*decimal(x["price"]))}</td></tr>' for x in v["items"])
@@ -424,12 +525,16 @@ def html_preview(doc, v, rev):
 
 
 def pdf_bytes(doc, v, rev):
-    if doc['type']=='Quote':
+    if doc["type"]=="Quote" or ("workTasks" in v and doc["type"]=="Invoice"):
         return _quote_pdf(doc,v,rev)
     company = v.get("company") or {}
     buf = BytesIO()
     pdf = SimpleDocTemplate(buf, pagesize=letter, rightMargin=31, leftMargin=31, topMargin=28, bottomMargin=34,
                             title=f"{doc['number']} R{rev:02d}", author=company.get("name","Stoneway"))
+    grouped="workTasks" in v
+    if grouped:
+        pdf=BaseDocTemplate(buf,pagesize=letter,title=f"{doc['number']} R{rev:02d}",author=company.get("name","Stoneway"))
+        frame=Frame(31,QUOTE_BOTTOM,QUOTE_WIDTH,QUOTE_HEIGHT,leftPadding=0,rightPadding=0,topPadding=0,bottomPadding=0,id="commercial")
     width = 550
     blue, green, edge = colors.HexColor(BLUE), colors.HexColor(GREEN), colors.HexColor(BORDER)
     normal = ParagraphStyle("Normal", fontName="Helvetica", fontSize=9.1, leading=11.5, textColor=colors.HexColor("#15212a"), spaceAfter=0, splitLongWords=True)
@@ -490,6 +595,12 @@ def pdf_bytes(doc, v, rev):
     bottom=Table([[tbl(co,[100,175],False,header="Company Details"),tbl(pay,[108,167],False,header="Payment Details")]],colWidths=[275,275],hAlign="LEFT")
     bottom.setStyle(TableStyle([("VALIGN",(0,0),(-1,-1),"TOP"),("LEFTPADDING",(0,0),(-1,-1),0),("RIGHTPADDING",(0,0),(-1,-1),0),("TOPPADDING",(0,0),(-1,-1),0),("BOTTOMPADDING",(0,0),(-1,-1),0)]))
     story.append(bottom)
+    if grouped:
+        story=[]
+        for index,planned in enumerate(_quote_layout(doc,v,rev)):
+            if index:
+                story.append(PageBreak())
+            story.extend(planned["parts"])
     if doc["type"]=="Contract":
         story.append(PageBreak())
         details=v.get("contractDetails")
@@ -533,5 +644,9 @@ def pdf_bytes(doc, v, rev):
         canvas.drawString(31,13,f"{doc.get('projectCode') or '—'} | {doc['number']} | R{rev:02d} | {TITLE[doc['type']]}")
         canvas.drawRightString(581,13,f"Page {document.page}")
         canvas.restoreState()
-    pdf.build(story,onFirstPage=document_footer,onLaterPages=document_footer)
+    if grouped:
+        pdf.addPageTemplates([PageTemplate(id="work",frames=[frame],onPage=document_footer)])
+        pdf.build(story)
+    else:
+        pdf.build(story,onFirstPage=document_footer,onLaterPages=document_footer)
     return buf.getvalue()

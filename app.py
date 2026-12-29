@@ -50,6 +50,11 @@ st.markdown("""<style>
 .sw-paper .sw-items th:first-child{width:52%}.sw-paper .sw-items th:nth-child(2){width:10%}.sw-paper .sw-items th:nth-child(3),.sw-paper .sw-items th:nth-child(4){width:19%}
 .sw-paper .sw-items th:not(:first-child),.sw-paper .sw-items td.num{text-align:right;white-space:nowrap}
 .sw-paper .sw-items .blank td{height:20px;padding:0 6px}
+.sw-paper .sw-items.sw-grouped th:first-child{width:8%}.sw-paper .sw-items.sw-grouped th:nth-child(2){width:44%;text-align:left}.sw-paper .sw-items.sw-grouped th:nth-child(3){width:15%}.sw-paper .sw-items.sw-grouped th:nth-child(4){width:16%}.sw-paper .sw-items.sw-grouped th:nth-child(5){width:17%}
+.sw-paper .sw-items.sw-grouped .sw-task-row td{background:#e7f1fb;font-weight:700;color:#226eae}
+.sw-paper .sw-items.sw-grouped .sw-subtask-row td:nth-child(2){padding-left:13px}
+.sw-paper .sw-items.sw-grouped .sw-unit{font-size:.86em;white-space:normal;color:#495664}
+.sw-paper .sw-items.sw-grouped td.num{white-space:normal}
 .sw-paper-summary{display:grid;grid-template-columns:1.4fr 1fr;gap:15px;margin:13px 0;align-items:start}
 .sw-paper .sw-note{white-space:pre-wrap;min-height:80px;border:1px solid #5d6670;padding:7px;margin-top:3px;font-size:12px}
 .sw-paper .totals th{width:54%}.sw-paper .totals td{text-align:right;white-space:nowrap}.sw-paper .totals tr:last-child td{font-weight:750;background:#e9f3fc}
@@ -854,6 +859,53 @@ def contract_builder(editing):
         if ok:go("Contracts",editing=None,selected_doc=new_id)
 
 
+def work_scope_editor(base,tag,new=False):
+    blue_label("DESCRIPTION OF WORK")
+    st.caption("Add main tasks and their priced subtasks. Task subtotals and line totals are calculated automatically.")
+    key=tag+"_work_tasks_v10"
+    if key not in SS:
+        SS[key]=M.editor_work(base,new=new)
+    model=SS[key]
+    tasks=[];items=[]
+    for idx,task in enumerate(model,1):
+        tid=task["id"];prefix=tag+"_task_"+tid
+        with st.container(border=True):
+            title_col,delete_col=st.columns([5,1],vertical_alignment="center")
+            title=title_col.text_input(f"Main task {idx:02d}",task["title"],key=prefix+"_title",max_chars=200,placeholder="e.g. Bedroom Flooring Renovation")
+            if delete_col.button("Remove task",key=prefix+"_delete",disabled=len(model)==1,width="stretch"):
+                SS[key]=[t for t in model if t["id"]!=tid];st.rerun()
+            show=st.checkbox("Show subtask prices on client documents",value=task.get("showPrices",True),key=prefix+"_prices",
+                             help="When unchecked, the printable document shows quantities, descriptions and the main task subtotal, but not individual subtask prices.")
+            tasks.append({"id":tid,"title":title.strip(),"showPrices":show})
+            label_columns=st.columns([.75,4,1.1,1.3,1.3,1.5,.65])
+            for col,label in zip(label_columns,["Item","Description","Qty","Unit","Unit price","Line total",""]):
+                with col:blue_label(label or " ")
+            group_items=[]
+            for j,row in enumerate(task["items"],1):
+                rid=row["id"];rkey=prefix+"_row_"+rid
+                a,b,c,d,e,f,g=st.columns([.75,4,1.1,1.3,1.3,1.5,.65],vertical_alignment="center")
+                a.write(f"{idx}.{j}")
+                desc=b.text_area(f"Subtask {idx}.{j}",row["desc"],height=80,key=rkey+"_desc",label_visibility="collapsed",placeholder="Description of work")
+                qty=c.number_input(f"Quantity {idx}.{j}",min_value=0.001,value=max(.001,float(row["qty"])),step=1.0,format="%.3f",key=rkey+"_qty",label_visibility="collapsed")
+                unit=d.selectbox(f"Unit {idx}.{j}",M.WORK_UNITS,index=M.WORK_UNITS.index(row.get("unit","Lump sum")),key=rkey+"_unit",label_visibility="collapsed")
+                price=e.number_input(f"Unit price {idx}.{j}",min_value=0.0,value=float(row["price"]),step=50.0,format="%.2f",key=rkey+"_price",label_visibility="collapsed")
+                item={"taskId":tid,"desc":desc,"qty":float(qty),"unit":unit,"price":float(price)}
+                f.markdown("**"+M.money(M.line_amount(item))+"**")
+                if g.button("×",key=rkey+"_remove",help="Remove subtask",disabled=len(task["items"])==1):
+                    task["items"]=[r for r in task["items"] if r["id"]!=rid];st.rerun()
+                group_items.append(item)
+            a,b=st.columns([2,1])
+            if a.button("＋ Add subtask",key=prefix+"_add"):
+                task["items"].append({"id":M.uid(),"desc":"","qty":1.0,"unit":"Lump sum","price":0.0});st.rerun()
+            b.metric(f"Task {idx:02d} subtotal",M.money(M.task_amount(group_items)))
+            items.extend(group_items)
+    if st.button("＋ Add main task",key=tag+"_add_task",type="secondary"):
+        model.append({"id":M.uid(),"title":"","showPrices":True,"items":[{"id":M.uid(),"desc":"","qty":1.0,"unit":"Lump sum","price":0.0}]});st.rerun()
+    if "workTasks" not in base and not new:
+        st.caption("This revision starts with the original line items under Scope of work. Earlier revisions keep their original flat layout.")
+    return tasks,items
+
+
 def doc_editor(editing):
     doc=M.doc_by_id(raw_state,editing.get("id")) if editing.get("id") else None
     kind=doc["type"] if doc else "Quote"
@@ -923,25 +975,7 @@ def doc_editor(editing):
         title=a.text_input("Project title",base["title"],key=tag+"_title")
         issued=b.date_input("Document date",date_value(base["date"]),key=tag+"_date")
         due=st.date_input("Payment due",date_value(base.get("due")),key=tag+"_due").isoformat() if kind=="Invoice" else ""
-        label_columns=st.columns([5,1.25,1.7,1.8,.7])
-        for col,label in zip(label_columns,["Descriptions","Qty","Price","Total",""]):
-            with col:blue_label(label or " ")
-        rows_key=tag+"_rows"
-        if rows_key not in SS:
-            SS[rows_key]=[{"id":M.uid(),**x} for x in base["items"]]
-        items=[]
-        for ix,row in enumerate(SS[rows_key]):
-            c1,c2,c3,c4,c5=st.columns([5,1.25,1.7,1.8,.7],vertical_alignment="center")
-            rid=row["id"]
-            desc=c1.text_area(f"Description {ix+1}",row["desc"],height=76,key=tag+"desc"+rid,label_visibility="collapsed",placeholder="Description of work")
-            qty=c2.number_input(f"Quantity {ix+1}",min_value=0.01,value=max(0.01,float(row["qty"])),step=1.0,format="%.2f",key=tag+"qty"+rid,label_visibility="collapsed")
-            price=c3.number_input(f"Price {ix+1}",min_value=0.0,value=float(row["price"]),step=50.0,format="%.2f",key=tag+"price"+rid,label_visibility="collapsed")
-            c4.markdown("**"+M.money(M.decimal(qty)*M.decimal(price))+"**")
-            if c5.button("×",key=tag+"remove"+rid,help="Remove this item",disabled=len(SS[rows_key])==1):
-                SS[rows_key]=[x for x in SS[rows_key] if x["id"]!=rid];st.rerun()
-            items.append({"desc":desc,"qty":float(qty),"price":float(price)})
-        if st.button("＋ Add line item",key=tag+"_add"):
-            SS[rows_key].append({"id":M.uid(),"desc":"","qty":1.0,"price":0.0});st.rerun()
+        work_tasks,items=work_scope_editor(base,tag,new=doc is None)
         left,right=st.columns([1.15,1])
         with left:
             blue_label("Note to Client")
@@ -967,7 +1001,7 @@ def doc_editor(editing):
             deposit=st.number_input("Deposit terms (CAD)" if kind=="Invoice" else "Required deposit (CAD)",min_value=0.0,value=float(base.get("deposit",0)),step=100.0,key=tag+"_deposit")
         reason=st.text_input("Revision reason",key=tag+"_reason",placeholder="Reason for changing scope or price") if doc else "Initial issue"
     v={"title":title,"client":customer,"address":address,"phone":phone,"email":email,"date":issued.isoformat(),"completion":completion.isoformat(),
-       "due":due,"items":items,"discount":float(discount),"tax":float(tax),"deposit":float(deposit),"notes":notes,"payment":payment,
+       "due":due,"workTasks":work_tasks,"items":items,"discount":float(discount),"tax":float(tax),"deposit":float(deposit),"notes":notes,"payment":payment,
        "company":copy.deepcopy(raw_state["company"]),"reason":reason,"createdAt":M.timestamp()}
     if kind=="Quote":
         v["approximateStart"]=approximate_start.isoformat()
