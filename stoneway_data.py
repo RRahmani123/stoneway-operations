@@ -39,6 +39,7 @@ DOCUMENT_FILE_MIMES = {
 DOCUMENT_CATEGORIES = ["Agreement / contract", "Quote / estimate", "Invoice / receipt", "Permit / approval", "Design / specification", "Other"]
 FILE_MAX = 3 * 1024 * 1024
 WORKSPACE_MAX = 28 * 1024 * 1024
+NOTIFICATION_LIMIT = 1000
 PROJECT_TIMEZONE = ZoneInfo("America/Toronto")
 PROJECT_CODE_RE = re.compile(r"PRJ-(\d{4})-(\d{3,})\Z")
 
@@ -181,7 +182,7 @@ def blank():
         "company": {"name": "Stoneway Landscaping & Renovation", "phone": "613 890 1000",
                     "email": "info@stonewaylandscape.ca", "hst": "", "address": "",
                     "payment": "E-transfer / Cash / Cheque"},
-        "projects": [], "docs": [], "events": [], "users": [],
+        "projects": [], "docs": [], "events": [], "users": [], "notifications": [],
         "contractTemplate": deepcopy(DEFAULT_CONTRACT_TERMS),
     }
 
@@ -711,6 +712,112 @@ def set_project_file_sharing(state, project_id, file_id, shared, actor_id, demo=
 
 
 
+def record_document_notifications(before, after, actor_id, demo=False):
+    """Record file/document changes in the same transaction as the underlying edit.
+
+    Comparing committed records catches all supported edit paths without interpreting
+    free-text activity logs. Existing records do not create retroactive alerts.
+    """
+    actor=_file_actor(after,actor_id,{"admin","employee"},demo)
+    notices=[]
+    projects={p["id"]:p for p in before["projects"]}
+    current={p["id"]:p for p in after["projects"]}
+    def notice(project, kind, target_id, item, action, detail, section=""):
+        if not project:
+            return
+        notices.append({"id":uid(),"at":timestamp(),"projectId":project["id"],
+                        "projectCode":project.get("projectCode",""),"projectName":project["name"],
+                        "kind":kind,"targetId":target_id,"itemName":str(item),"section":section,
+                        "action":action,"detail":detail,"actorId":actor["id"],
+                        "actorName":actor["name"],"actorRole":actor["role"],"readBy":[]})
+    for pid in dict.fromkeys([*current,*projects]):
+        p=current.get(pid) or projects[pid]
+        old_files={f["id"]:f for f in projects.get(pid,{}).get("files",[])}
+        new_files={f["id"]:f for f in current.get(pid,{}).get("files",[])}
+        for fid,f in new_files.items():
+            old=old_files.get(fid)
+            section=file_section(f)
+            item=f["name"]
+            if old is None:
+                submission=file_approval(f)=="Pending"
+                notice(p,"file",fid,item,"New submission" if submission else "File uploaded",
+                       "Awaiting administrator approval." if submission else
+                       ("Shared with assigned clients." if f.get("shared") and active(p) else "Stored in project files."),
+                       section)
+            elif file_approval(old)!=file_approval(f):
+                status=file_approval(f)
+                detail=("Approved and shared with assigned clients." if f.get("shared") and active(p) else
+                        "Approved; client access is not active.") if status=="Approved" else "Rejected; not visible to clients."
+                notice(p,"file",fid,item,"File "+status.lower(),detail,section)
+            elif bool(old.get("shared"))!=bool(f.get("shared")):
+                shared=f.get("shared")
+                notice(p,"file",fid,item,"File shared" if shared else "File unshared",
+                       ("Available to assigned clients on active projects." if shared else "Removed from client view."),section)
+            elif any(old.get(k)!=f.get(k) for k in ("name","content","mime","category","section","reviewNote")):
+                notice(p,"file",fid,item,"File updated","File contents or details changed.",section)
+        for fid,f in old_files.items():
+            if fid not in new_files:
+                notice(p,"file",fid,f["name"],"File removed","Removed from project files.",file_section(f))
+        if pid in projects and pid in current and active(projects[pid])!=active(current[pid]):
+            if any(f.get("shared") and file_approval(f)=="Approved" for f in new_files.values()) or any(
+                    d["projectId"]==pid and d["status"]!="Draft" for d in after["docs"]):
+                notice(p,"project",pid,p["name"],"Client access reopened" if active(p) else "Client access ended",
+                       "Project status changed the availability of shared documents.")
+    old_docs={d["id"]:d for d in before["docs"]}
+    new_docs={d["id"]:d for d in after["docs"]}
+    for did,d in new_docs.items():
+        old=old_docs.get(did)
+        p=current.get(d["projectId"])
+        label=d["number"]+" · "+d["type"]
+        if old is None:
+            notice(p,"document",did,label,d["type"]+" created","Draft created.")
+        elif old["versions"]!=d["versions"]:
+            notice(p,"document",did,label,d["type"]+" revised",
+                   f"Revision R{len(d['versions']):02d} saved. Status: {d['status']}.")
+        elif old["status"]!=d["status"]:
+            notice(p,"document",did,label,d["type"]+" status changed",f"{old['status']} → {d['status']}.")
+        elif old.get("payments",[])!=d.get("payments",[]):
+            notice(p,"document",did,label,"Invoice payment updated","Recorded payments or invoice balance changed.")
+    for did,d in old_docs.items():
+        if did not in new_docs:
+            notice(current.get(d["projectId"]) or projects.get(d["projectId"]),"document",did,
+                   d["number"]+" · "+d["type"],d["type"]+" removed","Document removed.")
+    if notices:
+        after["notifications"]=(list(reversed(notices))+after.get("notifications",[]))[:NOTIFICATION_LIMIT]
+    return len(notices)
+
+
+def admin_notifications(state, actor_id, demo=False, unread_only=False):
+    _file_actor(state,actor_id,{"admin"},demo)
+    return [n for n in state.get("notifications",[]) if not unread_only or actor_id not in n.get("readBy",[])]
+
+
+def mark_notifications_read(state, actor_id, notification_ids=None, demo=False):
+    notices=admin_notifications(state,actor_id,demo=demo)
+    ids=set(notification_ids) if notification_ids is not None else None
+    for n in notices:
+        if (ids is None or n["id"] in ids) and actor_id not in n.setdefault("readBy",[]):
+            n["readBy"].append(actor_id)
+
+
+def validate_notification_backup(state):
+    notices=state.get("notifications",[])
+    if not isinstance(notices,list) or len(notices)>NOTIFICATION_LIMIT:
+        raise ValueError("Invalid notification history.")
+    seen=set()
+    for n in notices:
+        if not isinstance(n,dict) or not all(isinstance(n.get(k),str) for k in
+                ("id","at","projectId","projectCode","projectName","kind","targetId","itemName","section","action","detail","actorId","actorName","actorRole")):
+            raise ValueError("Invalid notification record.")
+        if not n["id"] or n["id"] in seen or n["kind"] not in {"file","document","project"} or n["actorRole"] not in {"admin","employee"}:
+            raise ValueError("Invalid notification record.")
+        seen.add(n["id"])
+        if not isinstance(n.get("readBy"),list) or not all(isinstance(x,str) for x in n["readBy"]):
+            raise ValueError("Invalid notification read state.")
+        datetime.fromisoformat(n["at"])
+    state["notifications"]=notices
+
+
 def password_hash(password):
     salt = secrets.token_hex(16)
     hashed = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1)
@@ -822,6 +929,7 @@ def restore_demo_backup(content):
         if "contractTemplate" in state:
             validate_contract_terms(state["contractTemplate"])
         else:state["contractTemplate"]=deepcopy(DEFAULT_CONTRACT_TERMS)
+        validate_notification_backup(state)
         state["users"]=[]  # exports never contain credentials
         ensure_project_codes(state)
         state["revision"]=int(state.get("revision",0))+1
@@ -856,6 +964,13 @@ class Store:
             add_user(s, "Stoneway Administrator", first_admin_email, first_admin_password, "admin")
             param = "%s" if self.pg else "?"
             con.execute(f"INSERT INTO stoneway_workspace(id,revision,payload) VALUES (1,0,{param}) ON CONFLICT(id) DO NOTHING", (encoded_state(s),))
+
+    def current_revision(self):
+        with self.connect() as con:
+            row=con.execute("SELECT revision FROM stoneway_workspace WHERE id=1").fetchone()
+            if not row:
+                raise RuntimeError("Workspace has not been initialized.")
+            return int(row[0])
 
     def load(self):
         with self.connect() as con:

@@ -6,7 +6,7 @@ import copy
 import json
 import os
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -155,6 +155,7 @@ def _commit(mutator, message="Saved."):
     try:
         new = copy.deepcopy(raw_state)
         result = mutator(new)
+        M.record_document_notifications(raw_state,new,actor_id,demo=not SHARED)
         if SHARED:
             store.save(new, raw_state["revision"])
         else:
@@ -265,17 +266,51 @@ if not SHARED:
     st.sidebar.info("Demo · Sample data only")
 else:
     st.sidebar.caption(f"{user_name} · {role.title()}")
-pages = (["Overview"] if not client else []) + ["Projects","Schedule"] + (["File approvals","Quotes","Contracts","Invoices","Payments","Company settings"] if admin else [])
+pages = (["Overview"] if not client else []) + ["Projects","Schedule"] + (["Notifications","File approvals","Quotes","Contracts","Invoices","Payments","Company settings"] if admin else [])
 stored_page = SS.get("page", pages[0])
 if stored_page not in pages:
     stored_page = pages[0]
 nav_key = f"nav_{role}_{SS.get('nav_epoch',0)}"
 page = st.sidebar.radio("Workspace", pages, index=pages.index(stored_page), label_visibility="collapsed", key=nav_key)
-if admin:
-    st.sidebar.caption(f"Files awaiting approval: {len(M.pending_project_files(raw_state))}")
 if page != stored_page:
     SS["editing"] = None
 SS["page"] = page
+
+
+@st.fragment(run_every="15s" if SHARED else None)
+def notification_badge():
+    """Poll only the revision unless a workspace change has occurred."""
+    if not admin:
+        return
+    cache_key=f"notification_summary_{actor_id}"
+    cached=SS.get(cache_key)
+    try:
+        revision=store.current_revision() if SHARED else raw_state["revision"]
+        if not SHARED or cached is None or cached["revision"]!=revision:
+            source=store.load() if SHARED and revision!=raw_state["revision"] else raw_state
+            unread=M.admin_notifications(source,actor_id,demo=not SHARED,unread_only=True)
+            current={"revision":source["revision"],"unread":[n["id"] for n in unread],
+                     "pending":len(M.pending_project_files(source))}
+            if cached is not None:
+                new_count=len(set(current["unread"])-set(cached["unread"]))
+                if new_count:
+                    st.toast(f"{new_count} new document notification"+("s" if new_count!=1 else "")+".",icon="🔔")
+            SS[cache_key]=current
+            cached=current
+        if SHARED and page=="Notifications" and cached["revision"]!=raw_state["revision"]:
+            st.rerun()
+    except Exception:
+        st.caption("Notification refresh unavailable. Use Refresh workspace.")
+    if cached is None:
+        return
+    if st.button(f"🔔 Notifications ({len(cached['unread'])})",key="notification_inbox_button",width="stretch"):
+        go("Notifications",editing=None)
+    st.caption(f"Files awaiting approval: {cached['pending']}")
+
+
+if admin:
+    with st.sidebar:
+        notification_badge()
 if SHARED:
     st.sidebar.caption("Click refresh to see recent team updates.")
     if st.sidebar.button("Refresh workspace"):
@@ -472,6 +507,8 @@ def render_project_file(p,f,scope):
 def project_files(p, section="media"):
     manual=section=="documents"
     files=[f for f in p["files"] if M.file_section(f)==section]
+    if admin and SS.get("notification_file_id"):
+        files.sort(key=lambda f:f["id"]!=SS.get("notification_file_id"))
     if manual:
         st.subheader("Uploaded project documents")
     if admin or employee:
@@ -503,6 +540,86 @@ def project_files(p, section="media"):
             render_project_file(p,f,"project_"+section)
 
 
+def notification_time(raw):
+    try:
+        stamp=datetime.fromisoformat(raw)
+        return stamp.astimezone(M.PROJECT_TIMEZONE).strftime("%b %d, %Y · %I:%M %p %Z")
+    except (TypeError,ValueError):
+        return str(raw)
+
+
+def open_notification(n):
+    if not admin:
+        return
+    ok,_=write(lambda state:M.mark_notifications_read(state,actor_id,[n["id"]],demo=not SHARED),"")
+    if not ok:
+        return
+    p=M.project_by_id(raw_state,n["projectId"])
+    if n["kind"]=="document":
+        d=M.doc_by_id(raw_state,n["targetId"])
+        if d:
+            kind=d["type"]
+            go({"Quote":"Quotes","Contract":"Contracts","Invoice":"Invoices"}[kind],
+               selected_doc=d["id"],editing=None,**{"docsearch_"+kind:"","docstatus_"+kind:"All"})
+            return
+    if p:
+        if n["kind"]=="file":
+            f=next((f for f in p["files"] if f["id"]==n["targetId"]),None)
+            if f and M.file_approval(f)=="Pending":
+                go("File approvals",approval_project=p["id"],notification_file_id=f["id"])
+                return
+        tab="Documents" if n.get("section")=="documents" or n["kind"]=="document" else "Photos & designs"
+        if n["kind"]=="project":
+            tab="Documents"
+        go("Projects",selected_project=p["id"],project_form=False,project_search="",
+           project_tab=tab,notification_file_id=n["targetId"])
+        return
+    st.rerun()
+
+
+def notifications_page():
+    if not admin:
+        return
+    header("Notifications","Updates to employee submissions, project files and client documents.")
+    notices=M.admin_notifications(raw_state,actor_id,demo=not SHARED)
+    unread=[n for n in notices if actor_id not in n.get("readBy",[])]
+    a,b,c=st.columns([1,1,1])
+    a.metric("Unread",len(unread))
+    b.metric("File approvals pending",len(M.pending_project_files(raw_state)))
+    if c.button("Mark all as read",disabled=not unread,width="stretch"):
+        success_rerun(write(lambda state:M.mark_notifications_read(state,actor_id,demo=not SHARED),"Notifications marked as read.")[0])
+    filters=st.columns([1,1])
+    visibility=filters[0].segmented_control("Notifications",["All","Unread"],default="All",key="notification_visibility")
+    category=filters[1].selectbox("Type",["All changes","File uploads and changes","Quote, contract and invoice changes","Client access"],key="notification_category")
+    shown=unread if visibility=="Unread" else notices
+    mapping={"File uploads and changes":"file","Quote, contract and invoice changes":"document","Client access":"project"}
+    if category in mapping:
+        shown=[n for n in shown if n["kind"]==mapping[category]]
+    if not shown:
+        st.info("No notifications match this view." if notices else "New document and file changes will appear here.")
+        return
+    page_size=20
+    page_count=(len(shown)+page_size-1)//page_size
+    number=st.selectbox("Page",list(range(1,page_count+1)),key="notification_page_number") if page_count>1 else 1
+    for n in shown[(number-1)*page_size:number*page_size]:
+        is_unread=actor_id not in n.get("readBy",[])
+        with st.container(border=True):
+            left,right=st.columns([4,1])
+            left.write(("🔵 " if is_unread else "")+n["action"])
+            left.text(n["itemName"])
+            left.caption(f"{n['projectCode']} · {n['projectName']}")
+            left.write(n["detail"])
+            left.caption(f"{n['actorName']} ({n['actorRole'].title()}) · {notification_time(n['at'])}")
+            p=M.project_by_id(raw_state,n["projectId"])
+            f=next((f for f in p["files"] if f["id"]==n["targetId"]),None) if p and n["kind"]=="file" else None
+            label="Review file" if f and M.file_approval(f)=="Pending" else "Open record"
+            if right.button(label,key="open_notice_"+n["id"],disabled=not p,width="stretch"):
+                open_notification(n)
+            if is_unread and right.button("Mark read",key="read_notice_"+n["id"],width="stretch"):
+                success_rerun(write(lambda state:M.mark_notifications_read(state,actor_id,[n["id"]],demo=not SHARED),"Notification marked as read.")[0])
+    st.caption(f"Showing up to {M.NOTIFICATION_LIMIT:,} most recent document changes.")
+
+
 def file_approvals_page():
     if not admin:
         return
@@ -513,10 +630,12 @@ def file_approvals_page():
         st.success("All employee submissions have been reviewed.")
         return
     project_ids=list(dict.fromkeys(p["id"] for p,f in pending))
-    selected=st.selectbox("Filter project",["All projects"]+project_ids,
-                          format_func=lambda pid:pid if pid=="All projects" else project_label(M.project_by_id(raw_state,pid)))
+    choices=["All projects"]+project_ids
+    preferred=SS.pop("approval_project",None)
+    selected=st.selectbox("Filter project",choices,index=choices.index(preferred) if preferred in choices else 0,
+                          key=f"approval_filter_{SS.get('nav_epoch',0)}",format_func=lambda pid:pid if pid=="All projects" else project_label(M.project_by_id(raw_state,pid)))
     pending=[(p,f) for p,f in pending if selected=="All projects" or p["id"]==selected]
-    pending.sort(key=lambda pair:pair[1].get("uploadedAt",pair[1].get("date","")),reverse=True)
+    pending.sort(key=lambda pair:(pair[1]["id"]==SS.get("notification_file_id"),pair[1].get("uploadedAt",pair[1].get("date",""))),reverse=True)
     cols=st.columns(min(2,len(pending)))
     for j,(p,f) in enumerate(pending):
         with cols[j%len(cols)],st.container(border=True):
@@ -562,7 +681,8 @@ def projects_page():
     SS["selected_project"]=pid
     p=M.project_by_id(data,pid)
     st.divider();st.subheader(p["name"]);st.caption(p.get("projectCode","")+" · "+p["status"]+" · "+p["address"])
-    tabs=st.tabs(["Overview","Schedule","Photos & designs","Documents"])
+    tabs=st.tabs(["Overview","Schedule","Photos & designs","Documents"],
+                 default=SS.pop("project_tab","Overview"),key=f"project_tabs_{pid}_{SS.get('nav_epoch',0)}")
     with tabs[0]:
         a,b=st.columns([1.5,1])
         a.write(p["description"] or "No description entered.")
@@ -1087,6 +1207,7 @@ def settings_page():
 if page=="Overview":overview()
 elif page=="Projects":projects_page()
 elif page=="Schedule":schedule_page()
+elif page=="Notifications" and admin:notifications_page()
 elif page=="File approvals" and admin:file_approvals_page()
 elif page in {"Quotes","Contracts","Invoices"} and admin:docs_page({"Quotes":"Quote","Contracts":"Contract","Invoices":"Invoice"}[page])
 elif page=="Payments" and admin:payments_page()
