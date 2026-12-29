@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from urllib.parse import urlparse
 import stoneway_data as M
 
-STONEWAY_RELEASE="11.0"
+STONEWAY_RELEASE="11.1"
 
 
 class ManagedAuth:
@@ -189,8 +189,14 @@ def managed_sign_in(store,state,auth,owner_id,owner_email):
                     try:
                         number=M.canonical_phone(phone)
                         ss["sw_pending_phone"]=number
-                        allowed=any(u.get("active") and u.get("authId") and u["role"] in {"employee","client"} and u.get("phone")==number for u in state["users"])
-                        if allowed:
+                        if M.phone_login_allowed(state,number):
+                            # Provision only an explicitly authorized contact, with public signup disabled.
+                            # Duplicate provider identities can already exist after an interrupted request.
+                            if not M.phone_account(state,number):
+                                try:
+                                    auth.create_phone_user(number)
+                                except Exception:
+                                    pass
                             auth.send_phone_code(number)
                         st.info("If this number is registered and delivery is available, you will receive a verification code.")
                     except Exception:
@@ -201,7 +207,7 @@ def managed_sign_in(store,state,auth,owner_id,owner_email):
                     code=st.text_input("Six-digit verification code",max_chars=6,type="password")
                     verify=st.form_submit_button("Verify code",type="primary")
                 if verify:
-                    allowed=any(u.get("active") and u.get("authId") and u["role"] in {"employee","client"} and u.get("phone")==pending for u in state["users"])
+                    allowed=M.phone_login_allowed(state,pending)
                     try:
                         if not allowed or len(code)!=6 or not code.isascii() or not code.isdigit():
                             raise ValueError("invalid")
@@ -212,7 +218,7 @@ def managed_sign_in(store,state,auth,owner_id,owner_email):
                         st.rerun()
                     except Exception:
                         failed()
-        st.caption("Accounts are invitation-only. Contact Stoneway if you need access.")
+        st.caption("Clients sign in with the mobile number approved on their project. Employees and administrators must be registered by Stoneway.")
         st.stop()
 
     try:
@@ -228,7 +234,8 @@ def managed_sign_in(store,state,auth,owner_id,owner_email):
     method=ss.get("sw_method")
     user=M.managed_user(state,identity,method,require_mfa=False)
     candidate=M.is_owner_candidate(identity,method,owner_id,owner_email,require_mfa=False)
-    if not user and not candidate:
+    contact_candidate=M.can_link_contact_client(state,identity,method)
+    if not user and not candidate and not contact_candidate:
         clear_auth(auth,ss)
         st.error("This identity is not authorized for Stoneway. Contact your administrator.")
         if st.button("Return to sign in"):
@@ -288,6 +295,9 @@ def managed_sign_in(store,state,auth,owner_id,owner_email):
                 if candidate and not any(u.get("isOwner") for u in state["users"]):
                     M.bootstrap_owner(state,identity,method,owner_id,owner_email)
                 user=M.managed_user(state,identity,method)
+                if not user and M.can_link_contact_client(state,identity,method):
+                    M.link_contact_client(state,identity,method)
+                    user=M.managed_user(state,identity,method)
                 if not user:
                     raise ValueError("Your Stoneway account is not authorized.")
                 M.access_audit(state,user,"Signed in","Authenticator MFA" if admin else "SMS one-time code")

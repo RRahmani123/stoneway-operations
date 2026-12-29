@@ -18,7 +18,7 @@ from pathlib import Path
 from uuid import uuid4, UUID
 from zoneinfo import ZoneInfo
 
-STONEWAY_RELEASE = "11.0"
+STONEWAY_RELEASE = "11.1"
 
 PROJECT_STATUSES = ["Planning", "Scheduled", "In progress", "On hold", "Completed", "Cancelled"]
 TASK_STATUSES = ["Planned", "In progress", "Done", "On hold"]
@@ -233,6 +233,58 @@ def active(project):
     return project["status"] not in {"Completed", "Cancelled"}
 
 
+CLIENT_PORTAL_GRACE_DAYS = 15
+
+
+def completion_time(project):
+    """Trust only an actual, timezone-aware completion recorded by the app."""
+    try:
+        value=datetime.fromisoformat(project.get("completedAt",""))
+        return value.astimezone(timezone.utc) if value.tzinfo is not None else None
+    except (TypeError,ValueError,OverflowError):
+        return None
+
+
+def client_access_deadline(project):
+    completed=completion_time(project)
+    if project.get("status")!="Completed" or completed is None:
+        return None
+    try:
+        return completed+timedelta(days=CLIENT_PORTAL_GRACE_DAYS)
+    except OverflowError:
+        return None
+
+
+def client_access_open(project,now=None):
+    """Clients retain read-only portal access for 15 days after actual completion.
+    Cancellation is immediate; old completions without a timestamp remain closed.
+    """
+    if active(project):
+        return True
+    if project.get("status")!="Completed":
+        return False
+    now=now or datetime.now(timezone.utc)
+    completed=completion_time(project)
+    deadline=client_access_deadline(project)
+    return bool(completed and deadline and completed<=now<deadline)
+
+
+def stamp_project_completion(project,previous=None,now=None):
+    """Record completion once, on the administrator's transition to Completed."""
+    if project.get("status")!="Completed":
+        project.pop("completedAt",None)
+    elif previous and previous.get("status")=="Completed":
+        if completion_time(previous):
+            project["completedAt"]=previous["completedAt"]
+        else:
+            project.pop("completedAt",None)  # No invented completion date on legacy records.
+    else:
+        moment=now or datetime.now(timezone.utc)
+        if moment.tzinfo is None:
+            raise ValueError("Completion timestamp must include a timezone.")
+        project["completedAt"]=moment.astimezone(timezone.utc).isoformat()
+
+
 def blank():
     return {
         "schema": 1, "revision": 0, "counters": {"Quote": 130, "Contract": 90, "Invoice": 100},
@@ -367,6 +419,7 @@ def create_project(state, value, created_at=None):
     project["projectCode"] = _allocate_project_code(state["projectCounters"], year)
     project["projectCodeBasis"] = "created"
     project["projectCodeAssignedAt"] = created_at
+    stamp_project_completion(project)
     state["projects"].insert(0,project)
     event(state, f"Registered {project['projectCode']} · {project['name']}")
     return project["id"]
@@ -613,7 +666,7 @@ def scoped(state, role, project_ids=(), actor_id=None):
         u=next((u for u in state["users"] if u["id"]==actor_id and u.get("active") and u.get("authId")),None)
         if not u or u["role"]!=role:
             return blank()
-        project_ids=u.get("projectIds",[])
+        project_ids=effective_user(state,u).get("projectIds",[])
     if role == "admin":
         return deepcopy(state)
     out = blank()
@@ -639,7 +692,7 @@ def scoped(state, role, project_ids=(), actor_id=None):
         return out
     allowed = set(project_ids)
     for p in state["projects"]:
-        if p["id"] in allowed and active(p):
+        if p["id"] in allowed and client_access_open(p):
             copy = deepcopy(p)
             copy["team"] = ""
             for task in copy["tasks"]:
@@ -958,6 +1011,116 @@ def canonical_phone(value,provider=False):
     return "+"+digits
 
 
+def contact_phone(value):
+    try:
+        return canonical_phone(value)
+    except ValueError:
+        return ""
+
+
+def portal_phone(project):
+    """A contact phone only grants access if explicitly confirmed and still matches."""
+    number=contact_phone(project.get("phone"))
+    return number if number and project.get("clientPortalPhone")==number else ""
+
+
+def contact_client_projects(state,phone,accessible_only=True,now=None):
+    number=contact_phone(phone)
+    return [p for p in state["projects"] if number and portal_phone(p)==number and (not accessible_only or client_access_open(p,now))]
+
+
+def phone_account(state,phone):
+    number=contact_phone(phone)
+    return next((u for u in state["users"] if number and contact_phone(u.get("phone"))==number),None)
+
+
+def ensure_contact_portals(state):
+    """Migrate old V11 assignments only when the verified account exactly matches the project contact.
+    Unconfirmed historical contact numbers do not become authorization automatically.
+    """
+    if state.get("authMode")!="managed" or state.get("clientPortalMode")=="contact":
+        return False
+    for u in state["users"]:
+        number=contact_phone(u.get("phone"))
+        if u.get("role")!="client" or not u.get("authId") or not u.get("active") or not number:
+            continue
+        for p in state["projects"]:
+            if p["id"] in u.get("projectIds",[]) and contact_phone(p.get("phone"))==number and "clientPortalPhone" not in p:
+                p["clientPortalPhone"]=number
+    state["clientPortalMode"]="contact"
+    return True
+
+
+def set_project_contact_portal(state,project,action,previous=None):
+    """Called inside the administrator's project save transaction."""
+    number=contact_phone(project.get("phone"))
+    if action=="enable":
+        if project.get("phone","").strip() and not number:
+            raise ValueError("Enter a valid client mobile number with country code, or disable client access.")
+        existing=phone_account(state,number)
+        if existing and existing["role"]!="client":
+            raise ValueError("This phone belongs to a staff account. Use the client's own mobile number or disable client access.")
+        project["clientPortalPhone"]=number
+    elif action=="disable":
+        project["clientPortalPhone"]=""
+    elif action=="keep":
+        old=portal_phone(previous or {})
+        # A changed number must be explicitly confirmed, never silently reauthorized.
+        project["clientPortalPhone"]=old if old==number else ""
+    else:
+        raise ValueError("Choose a valid client access setting.")
+    return project["clientPortalPhone"]
+
+
+def effective_user(state,user):
+    if not user:
+        return None
+    if state.get("clientPortalMode")=="contact" and user["role"]=="client":
+        result=dict(user)
+        result["projectIds"]=[p["id"] for p in contact_client_projects(state,user.get("phone"))]
+        return result
+    return user
+
+
+def phone_login_allowed(state,phone):
+    """One phone belongs to one role. A disabled or conflicting account never auto-reactivates."""
+    u=phone_account(state,phone)
+    if u:
+        if not u.get("active") or not u.get("authId") or u["role"] not in {"employee","client"}:
+            return False
+        if u["role"]=="client" and state.get("clientPortalMode")=="contact":
+            return bool(contact_client_projects(state,phone))
+        return True
+    return state.get("clientPortalMode")=="contact" and bool(contact_client_projects(state,phone))
+
+
+def can_link_contact_client(state,identity,method):
+    if state.get("clientPortalMode")!="contact" or method!="phone" or not identity.get("phoneConfirmed") or not identity.get("otpAuth"):
+        return False
+    try:
+        aid=canonical_auth_id(identity.get("id"))
+        number=canonical_phone(identity.get("phone"),provider=True)
+    except ValueError:
+        return False
+    if phone_account(state,number) or any(u.get("authId")==aid for u in state["users"]):
+        return False
+    return bool(contact_client_projects(state,number))
+
+
+def link_contact_client(state,identity,method):
+    """Only a verified SMS identity for an approved active project may create a local client."""
+    if not can_link_contact_client(state,identity,method):
+        raise ValueError("Client phone is not authorized.")
+    number=canonical_phone(identity["phone"],provider=True)
+    projects=contact_client_projects(state,number)
+    u={"id":uid(),"name":str(projects[0]["client"])[:150],"role":"client","email":"","phone":number,
+       "authId":canonical_auth_id(identity["id"]),"active":True,"isOwner":False,"projectRestricted":True,
+       "projectIds":[]}
+    state["users"].append(u)
+    access_audit(state,u,"Client account activated","Verified project contact by SMS")
+    return u["id"]
+
+
 def canonical_auth_id(value):
     try:
         return str(UUID(str(value)))
@@ -1027,6 +1190,9 @@ def managed_user(state,identity,method,require_mfa=True):
             return None
     else:
         return None
+    u=effective_user(state,u)
+    if u["role"]=="client" and state.get("clientPortalMode")=="contact" and not u["projectIds"]:
+        return None
     return u
 
 
@@ -1054,6 +1220,7 @@ def bootstrap_owner(state,identity,method,owner_id,owner_email):
         u={"id":uid(),"name":"Company owner","role":"admin","active":True,"projectIds":[]}
         state["users"].append(u)
     state["authMode"]="managed"
+    ensure_contact_portals(state)
     u.update(authId=owner_id,email=owner_email.lower(),phone="",isOwner=True,projectRestricted=True)
     u.pop("passwordHash",None)
     access_audit(state,u,"Owner identity connected")
@@ -1085,6 +1252,11 @@ def register_managed_user(state,actor_id,name,role,identity,project_ids,legacy_i
     else:
         phone=canonical_phone(phone,provider=True)
         email=""
+    if state.get("clientPortalMode")=="contact":
+        if role=="client":
+            raise ValueError("Clients are activated from the approved project contact phone, not through Add user.")
+        if role=="employee" and contact_client_projects(state,phone,accessible_only=False):
+            raise ValueError("This phone is assigned to a client portal. Use a distinct employee mobile number.")
     assignments=validate_assignments(state,role,project_ids)
     legacy=next((u for u in state["users"] if u["id"]==legacy_id),None) if legacy_id else None
     if legacy_id and (not legacy or legacy.get("authId") or legacy["role"]!=role or legacy.get("isOwner")):
@@ -1111,7 +1283,10 @@ def update_managed_user(state,actor_id,target_id,name,project_ids,enabled):
         raise ValueError("You cannot change this account.")
     if not str(name).strip() or len(str(name))>150:
         raise ValueError("Enter a valid user name.")
-    u["projectIds"]=validate_assignments(state,u["role"],project_ids,allow_empty=True)
+    if u["role"]=="client" and state.get("clientPortalMode")=="contact":
+        u["projectIds"]=[]  # Permission comes from confirmed project contacts, not this account record.
+    else:
+        u["projectIds"]=validate_assignments(state,u["role"],project_ids,allow_empty=True)
     u["name"]=str(name).strip()
     u["active"]=bool(enabled)
     access_audit(state,actor,"Account access updated",f"{u['name']} · {'Active' if enabled else 'Disabled'} · {len(u['projectIds'])} project assignment(s)")
@@ -1127,6 +1302,8 @@ def import_business_backup(state,content,actor_id):
     source=restore_demo_backup(content)
     for key in ("company","projects","docs","counters","projectCounters","contractTemplate","events","notifications"):
         state[key]=deepcopy(source[key])
+    for p in state["projects"]:
+        p.pop("clientPortalPhone",None)
     access_audit(state,actor,"Business records imported",f"{len(state['projects'])} projects and {len(state['docs'])} commercial documents")
     return len(state["projects"])
 
@@ -1263,7 +1440,7 @@ class Store:
                         raise RuntimeError("An API role still has database privileges; remove inherited grants before enabling secure mode.")
             row=con.execute("SELECT revision,payload FROM public.stoneway_workspace WHERE id=1 FOR UPDATE").fetchone()
             if not row:
-                value=blank();value["authMode"]="managed"
+                value=blank();value["authMode"]="managed";value["clientPortalMode"]="contact"
                 con.execute("INSERT INTO public.stoneway_workspace(id,revision,payload) VALUES (1,0,%s) ON CONFLICT(id) DO NOTHING",(encoded_state(value),))
             # For an existing legacy workspace, the secure marker is written
             # atomically only after the configured owner completes MFA.
@@ -1285,7 +1462,10 @@ class Store:
     def load_with_project_codes(self):
         for _ in range(5):
             state = self.load()
-            if not ensure_project_codes(state):
+            changed=ensure_project_codes(state)
+            if ensure_contact_portals(state):
+                changed=True
+            if not changed:
                 return state
             try:
                 return self.save(state, state["revision"])

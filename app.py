@@ -12,7 +12,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-APP_RELEASE = "11.0"
+APP_RELEASE = "11.1"
 
 st.set_page_config(page_title="Stoneway Operations", page_icon="🌿", layout="wide", initial_sidebar_state="expanded")
 
@@ -20,7 +20,7 @@ st.set_page_config(page_title="Stoneway Operations", page_icon="🌿", layout="w
 def deployment_mismatch(filename):
     # Stop before reading or changing workspace data if the code bundle is mixed.
     st.error(f"Stoneway V{APP_RELEASE}: incompatible or missing {filename}.")
-    st.write("Upload app.py, stoneway_data.py, documents.py, managed_auth.py and requirements.txt from the same update ZIP to the root of your GitHub repository. Do not upload the ZIP itself or create an extra folder.")
+    st.write("Upload app.py, stoneway_data.py and managed_auth.py from the V11.1 update ZIP to the root of your existing V11 repository. Retain V11.0 documents.py and requirements.txt. Do not upload the ZIP itself or create an extra folder.")
     st.write("After Streamlit finishes updating, reboot the app if the message remains. If using demo mode, export your workspace backup before rebooting when possible.")
     st.stop()
 
@@ -45,7 +45,7 @@ except ModuleNotFoundError as exc:
 except ImportError:
     deployment_mismatch("documents.py")
 
-if getattr(D,"STONEWAY_RELEASE",None)!=APP_RELEASE or not all(
+if getattr(D,"STONEWAY_RELEASE",None)!="11.0" or not all(
         callable(getattr(D,name,None)) for name in ("html_preview","pdf_bytes","pretty_date")) or not getattr(D,"TITLE",None):
     deployment_mismatch("documents.py")
 
@@ -399,15 +399,18 @@ def access_guard():
     if time.time()-SS.get("sw_activity",0)>30*60 or time.time()-SS.get("sw_started",0)>12*3600:
         A.clear_auth(AUTH,SS);st.rerun()
     try:
+        # A time-based grace period can expire with no database write.
+        if client and any(not M.client_access_open(p) for p in data["projects"]):
+            st.rerun()
         if store.current_revision()!=raw_state["revision"]:
             fresh=store.load()
-            user=next((u for u in fresh["users"] if u["id"]==actor_id),None)
+            user=M.effective_user(fresh,next((u for u in fresh["users"] if u["id"]==actor_id),None))
             fields=("active","role","authId","email","phone","projectIds","isOwner")
             if not user or any(user.get(k)!=current_user.get(k) for k in fields):
                 st.rerun()
             # Re-scope when an assigned project is closed or reopened.
             old_visible={p["id"] for p in data["projects"]}
-            if not admin and old_visible!={p["id"] for p in fresh["projects"] if p["id"] in user.get("projectIds",[]) and M.active(p)}:
+            if not admin and old_visible!={p["id"] for p in fresh["projects"] if p["id"] in user.get("projectIds",[]) and (M.client_access_open(p) if client else M.active(p))}:
                 st.rerun()
     except Exception:
         st.rerun()
@@ -500,7 +503,24 @@ def project_editor(old=None):
         a,b=st.columns(2)
         name=a.text_input("Project name",p["name"]);customer=b.text_input("Client name",p["client"])
         address=a.text_input("Project address",p["address"]);category=b.selectbox("Category",M.CATEGORIES,index=M.CATEGORIES.index(p["category"]))
-        email=a.text_input("Email",p["email"]);phone=b.text_input("Phone",p["phone"])
+        email=a.text_input("Email",p["email"]);phone=b.text_input("Client contact phone",p["phone"],placeholder="+1 613 555 0100")
+        modes=["Keep current access","Confirm phone & enable client access","Disable client access"] if old else ["Confirm phone & enable client access","Disable client access"]
+        portal_setting=st.selectbox("Client portal access",modes,index=0,
+            help="Save to authorize the verified contact number for this project. Anyone who can verify that mobile number can see all active projects confirmed for it. Changing a number without confirming it disables access.")
+        if old:
+            current_portal=M.portal_phone(p)
+            if current_portal:
+                deadline=M.client_access_deadline(p)
+                st.caption("Confirmed client phone: "+current_portal+(" · Enabled" if M.client_access_open(p) else " · Access ended"))
+                if deadline:
+                    st.caption("Client access expires "+deadline.astimezone(M.PROJECT_TIMEZONE).strftime("%b %d, %Y %I:%M %p %Z"))
+            else:
+                st.caption("Client portal is not confirmed for this contact. Select Confirm phone & enable client access to authorize it.")
+        else:
+            st.caption("Saving confirms the entered mobile number belongs to the intended client (leave blank if not available). The client signs in by SMS; no separate user registration.")
+        st.caption("Clients retain access for 15 days after the project is marked Completed. Cancelled projects lose access immediately.")
+        if not MANAGED:
+            st.caption("Client SMS authentication operates only in configured secure mode.")
         start=a.date_input("Start date",date_value(p["start"]));end=b.date_input("Target completion",date_value(p["end"]))
         status=a.selectbox("Status",M.PROJECT_STATUSES,index=M.PROJECT_STATUSES.index(p["status"]));progress=b.number_input("Progress (%)",0,100,int(p["progress"]))
         team=st.text_input("Assigned team",p.get("team",""));desc=st.text_area("Scope / description",p.get("description",""))
@@ -512,6 +532,7 @@ def project_editor(old=None):
             value={**p,"id":p.get("id",M.uid()),"name":name.strip(),"client":customer.strip(),"address":address,"category":category,
                    "email":email,"phone":phone,"start":start.isoformat(),"end":end.isoformat(),"status":status,
                    "progress":100 if status=="Completed" else int(progress),"team":team,"description":desc}
+            action={"Keep current access":"keep","Confirm phone & enable client access":"enable","Disable client access":"disable"}[portal_setting]
             if old:
                 existing=M.project_by_id(s,value["id"])
                 if not existing:
@@ -520,10 +541,19 @@ def project_editor(old=None):
                 for key in ("projectCode","createdAt","projectCodeBasis","projectCodeAssignedAt"):
                     if key in existing:value[key]=existing[key]
                     else:value.pop(key,None)
+                M.stamp_project_completion(value,existing)
+                previous_phone=M.portal_phone(existing)
+                M.set_project_contact_portal(s,value,action,existing)
+                if M.portal_phone(value)!=previous_phone and MANAGED:
+                    M.access_audit(s,current_user,"Project client access changed","Confirmed mobile contact" if M.portal_phone(value) else "Client access disabled",value["id"])
                 s["projects"]=[value if x["id"]==value["id"] else x for x in s["projects"]]
                 M.event(s,f"Updated {value.get('projectCode','')} · {name}")
                 return value["id"]
-            return M.create_project(s,value)
+            M.set_project_contact_portal(s,value,action)
+            pid=M.create_project(s,value)
+            if M.portal_phone(value) and MANAGED:
+                M.access_audit(s,current_user,"Project client access enabled","Confirmed mobile contact",pid)
+            return pid
         ok,pid=write(mutate,"Project saved.")
         if ok:go("Projects",selected_project=pid,project_form=False)
 
@@ -757,7 +787,7 @@ def file_approvals_page():
 
 def projects_page():
     header("Your projects" if client else "Projects","Project progress, scheduled work, drawings and site photos.")
-    if client:st.info("Client access is limited to assigned active projects and shared files. Access ends at completion.")
+    if client:st.info("Access is limited to projects confirmed for your mobile number and shared files. Completed projects remain accessible for 15 days." if MANAGED else "Client preview: eligible projects and shared files.")
     if admin:
         if st.button("＋ New project",type="primary"):
             SS["project_form"]=True
@@ -791,6 +821,9 @@ def projects_page():
     SS["selected_project"]=pid
     p=M.project_by_id(data,pid)
     st.divider();st.subheader(p["name"]);st.caption(p.get("projectCode","")+" · "+p["status"]+" · "+p["address"])
+    deadline=M.client_access_deadline(p)
+    if deadline and M.client_access_open(p) and (client or admin):
+        st.info("Client portal access expires "+deadline.astimezone(M.PROJECT_TIMEZONE).strftime("%b %d, %Y at %I:%M %p %Z")+". Download any documents you need before this date." if client else "Client portal access expires "+deadline.astimezone(M.PROJECT_TIMEZONE).strftime("%b %d, %Y at %I:%M %p %Z")+".")
     tabs=st.tabs(["Overview","Schedule","Photos & designs","Documents"],
                  default=SS.pop("project_tab","Overview"),key=f"project_tabs_{pid}_{SS.get('nav_epoch',0)}")
     with tabs[0]:
@@ -1326,7 +1359,7 @@ def payments_page():
 def users_access_page():
     if not admin:
         return
-    header("Users & Access","Manage authorized accounts, project assignments and access history.")
+    header("Users & Access","Manage staff accounts, client contact access and access history.")
     if not MANAGED:
         st.info("Secure account management is available once STONEWAY_MODE is set to secure and Supabase is configured.")
         if SHARED and st.button("Open legacy accounts"):
@@ -1342,15 +1375,40 @@ def users_access_page():
     a,b,c=st.columns(3)
     a.metric("Administrators",sum(u["role"]=="admin" and bool(u.get("authId")) and u.get("active") for u in users))
     b.metric("Employees",sum(u["role"]=="employee" and bool(u.get("authId")) and u.get("active") for u in users))
-    c.metric("Clients",sum(u["role"]=="client" and bool(u.get("authId")) and u.get("active") for u in users))
+    c.metric("Clients activated",sum(u["role"]=="client" and bool(u.get("authId")) and u.get("active") and bool(M.contact_client_projects(raw_state,u.get("phone"))) for u in users))
     table([{"Name":u["name"],"Role":"Owner" if u.get("isOwner") else u["role"].title(),
             "Registered login":u.get("email") or u.get("phone") or "—",
             "State":("Active" if u.get("active") else "Disabled") if u.get("authId") else "Legacy — not linked",
-            "Projects":"All" if u["role"]=="admin" else ", ".join(project_label(M.project_by_id(raw_state,pid)) for pid in u.get("projectIds",[]) if M.project_by_id(raw_state,pid))}
+            "Projects":"All" if u["role"]=="admin" else ", ".join(project_label(M.project_by_id(raw_state,pid)) for pid in M.effective_user(raw_state,u).get("projectIds",[]) if M.project_by_id(raw_state,pid))}
            for u in users])
-    with st.expander("Add or link a user",expanded=True):
+    st.subheader("Project client access")
+    st.caption("No separate client registration: confirm the contact phone in the project. Clients activate their account at their first SMS verification.")
+    contact_rows=[]
+    for p in raw_state["projects"]:
+        number=M.portal_phone(p)
+        account=M.phone_account(raw_state,number)
+        deadline=M.client_access_deadline(p)
+        if not M.client_access_open(p):
+            status="Closed — access ended"
+        elif not number:
+            status="Needs phone confirmation" if p.get("phone") else "No contact phone"
+        elif account and (not account.get("active") or not account.get("authId") or account["role"]!="client"):
+            status="Account blocked"
+        elif account and account.get("authId"):
+            status="Activated"
+        else:
+            status="Ready for first SMS sign-in"
+        contact_rows.append({"Project":project_label(p),"Client":p["client"],"Contact phone":p.get("phone") or "—","Portal access":status,
+                             "Access expiry":deadline.astimezone(M.PROJECT_TIMEZONE).strftime("%b %d, %Y %I:%M %p %Z") if deadline else "15 days after completion" if M.active(p) else "Ended"})
+    if contact_rows:
+        table(contact_rows)
+        if st.button("Open projects to manage client contact access"):
+            go("Projects")
+    else:
+        st.info("Create a project with a client contact number to enable client access.")
+    with st.expander("Add or link a staff user",expanded=True):
         operation=st.radio("Account method",["Create phone OTP account","Link existing Supabase identity"],horizontal=True)
-        choices=["employee","client"]+(["admin"] if owner and operation=="Link existing Supabase identity" else [])
+        choices=["employee"]+(["admin"] if owner and operation=="Link existing Supabase identity" else [])
         role=st.selectbox("Account role",choices,format_func=str.title,key="access_new_role_"+operation)
         legacy_candidates=[u for u in users if not u.get("authId") and u["role"]==role and not u.get("isOwner")]
         legacy=st.selectbox("Legacy account to preserve (optional)",["New account"]+[u["id"] for u in legacy_candidates],
@@ -1398,7 +1456,7 @@ def users_access_page():
             except Exception:
                 st.error("The provider could not create or verify this identity. Check Supabase, and use Link existing identity if the account already exists.")
                 if created_id:st.code(created_id)
-        st.caption("New administrators must first be created and email-verified in Supabase. Only the owner can link them. Phone users verify their phone by SMS on first sign-in.")
+        st.caption("New administrators must first be created and email-verified in Supabase. Only the owner can link them. Employees verify by SMS on first sign-in. Clients use the approved phone in their project; do not register them here.")
     editable=[u for u in users if u.get("authId") and not u.get("isOwner") and u["id"]!=actor_id and (u["role"]!="admin" or owner)]
     if editable:
         with st.expander("Edit assignments or revoke access"):
@@ -1407,7 +1465,14 @@ def users_access_page():
             with st.form("access_edit_"+target):
                 new_name=st.text_input("Name",person["name"])
                 pids=[p["id"] for p in raw_state["projects"]]
-                projects=st.multiselect("Assigned projects",pids,default=[pid for pid in person.get("projectIds",[]) if pid in pids],format_func=lambda x:project_label(M.project_by_id(raw_state,x))) if person["role"]!="admin" else []
+                if person["role"]=="client":
+                    projects=M.effective_user(raw_state,person).get("projectIds",[])
+                    st.write("Client projects are automatically determined by the confirmed project contact number.")
+                    st.caption(", ".join(project_label(M.project_by_id(raw_state,pid)) for pid in projects) or "No active projects")
+                elif person["role"]=="employee":
+                    projects=st.multiselect("Assigned projects",pids,default=[pid for pid in person.get("projectIds",[]) if pid in pids],format_func=lambda x:project_label(M.project_by_id(raw_state,x)))
+                else:
+                    projects=[]
                 enabled=st.checkbox("Account enabled",value=person["active"])
                 submit=st.form_submit_button("Save access changes",type="primary")
             if submit:
