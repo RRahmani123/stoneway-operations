@@ -18,6 +18,8 @@ from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+STONEWAY_RELEASE = "10.1"
+
 PROJECT_STATUSES = ["Planning", "Scheduled", "In progress", "On hold", "Completed", "Cancelled"]
 TASK_STATUSES = ["Planned", "In progress", "Done", "On hold"]
 DOC_TYPES = ["Quote", "Contract", "Invoice"]

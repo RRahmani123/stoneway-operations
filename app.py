@@ -12,10 +12,45 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-import stoneway_data as M
-from documents import html_preview, pdf_bytes, TITLE, pretty_date
+APP_RELEASE = "10.1"
 
 st.set_page_config(page_title="Stoneway Operations", page_icon="🌿", layout="wide", initial_sidebar_state="expanded")
+
+
+def deployment_mismatch(filename):
+    # Stop before reading or changing workspace data if the code bundle is mixed.
+    st.error(f"Stoneway V{APP_RELEASE}: incompatible or missing {filename}.")
+    st.write("Upload app.py, stoneway_data.py and documents.py from the same update ZIP to the root of your GitHub repository. Do not upload the ZIP itself or create an extra folder.")
+    st.write("After Streamlit finishes updating, reboot the app if the message remains. If using demo mode, export your workspace backup before rebooting when possible.")
+    st.stop()
+
+
+try:
+    import stoneway_data as M
+except ModuleNotFoundError as exc:
+    if exc.name != "stoneway_data":
+        raise
+    deployment_mismatch("stoneway_data.py")
+
+if getattr(M,"STONEWAY_RELEASE",None)!=APP_RELEASE or not all(
+        callable(getattr(M,name,None)) for name in ("editor_work","grouped_work","line_amount","task_amount")) or not getattr(M,"WORK_UNITS",None):
+    deployment_mismatch("stoneway_data.py")
+
+try:
+    import documents as D
+except ModuleNotFoundError as exc:
+    if exc.name != "documents":
+        raise
+    deployment_mismatch("documents.py")
+except ImportError:
+    deployment_mismatch("documents.py")
+
+if getattr(D,"STONEWAY_RELEASE",None)!=APP_RELEASE or not all(
+        callable(getattr(D,name,None)) for name in ("html_preview","pdf_bytes","pretty_date")) or not getattr(D,"TITLE",None):
+    deployment_mismatch("documents.py")
+
+html_preview,pdf_bytes,TITLE,pretty_date=D.html_preview,D.pdf_bytes,D.TITLE,D.pretty_date
+
 st.markdown("""<style>
 [data-testid="stSidebar"]{background:#203c2a!important}
 [data-testid="stSidebar"] *, [data-testid="stSidebar"] label{color:#e8f0e9!important}
@@ -266,7 +301,7 @@ def new_quote(project_id=None):
 
 # Side navigation
 st.sidebar.markdown("## 🟩 Stoneway")
-st.sidebar.caption("LANDSCAPING & RENOVATION")
+st.sidebar.caption(f"LANDSCAPING & RENOVATION · V{APP_RELEASE}")
 if not SHARED:
     st.sidebar.info("Demo · Sample data only")
 else:
