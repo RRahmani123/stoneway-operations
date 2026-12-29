@@ -9,9 +9,9 @@ from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import SimpleDocTemplate, BaseDocTemplate, PageTemplate, Frame, Table, TableStyle, Paragraph, Spacer, KeepTogether, PageBreak
 from reportlab.graphics.shapes import Drawing, Polygon, Rect, String
-from stoneway_data import calc, money, paid, balance, latest, decimal, grouped_work, line_amount, task_amount
+from stoneway_data import calc, money, paid, balance, latest, decimal, grouped_work, line_amount, task_amount, deposit_amount
 
-STONEWAY_RELEASE = "10.1"
+STONEWAY_RELEASE = "10.2"
 
 BLUE = "#226eae"
 GREEN = "#81b43b"
@@ -63,8 +63,11 @@ def footer_rows(doc, v, rev, company):
     company_rows.extend([("Phone No.", company.get("phone")), ("Email", company.get("email"))])
     if company.get("address"):
         company_rows.append(("Address", company["address"]))
-    deposit = v.get("deposit", 0)
-    payment = [("Payment type", v.get("payment") or company.get("payment")), ("Email", company.get("email")), ("Deposit terms" if doc["type"] == "Invoice" else "Required deposit", money(deposit))]
+    deposit=money(deposit_amount(v))
+    if v.get("depositMode")=="percentage":
+        rate=format(decimal(v["depositPercent"]).normalize(),"f")
+        deposit=f"{rate}% ({deposit})"
+    payment = [("Payment type", v.get("payment") or company.get("payment")), ("Email", company.get("email")), ("Deposit terms" if doc["type"] == "Invoice" else "Required deposit", deposit)]
     if doc["type"] == "Invoice":
         current = rev == doc.get("currentRevision", len(doc.get("versions", [])))
         payment.extend([("Payments received", money(paid(doc)) if current else "—"),

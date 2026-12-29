@@ -12,7 +12,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-APP_RELEASE = "10.1"
+APP_RELEASE = "10.2"
 
 st.set_page_config(page_title="Stoneway Operations", page_icon="🌿", layout="wide", initial_sidebar_state="expanded")
 
@@ -33,7 +33,7 @@ except ModuleNotFoundError as exc:
     deployment_mismatch("stoneway_data.py")
 
 if getattr(M,"STONEWAY_RELEASE",None)!=APP_RELEASE or not all(
-        callable(getattr(M,name,None)) for name in ("editor_work","grouped_work","line_amount","task_amount")) or not getattr(M,"WORK_UNITS",None):
+        callable(getattr(M,name,None)) for name in ("editor_work","grouped_work","line_amount","task_amount","deposit_amount","normalize_deposit")) or not getattr(M,"WORK_UNITS",None):
     deployment_mismatch("stoneway_data.py")
 
 try:
@@ -941,6 +941,36 @@ def work_scope_editor(base,tag,new=False):
     return tasks,items
 
 
+def deposit_editor(base,tag,kind,project_total):
+    """Edit deposit terms independently of actual payment records."""
+    state_key=tag+"_deposit_values"
+    if state_key not in SS:
+        SS[state_key]={"fixed":float(M.deposit_amount(base)),"percentage":float(base.get("depositPercent",0))}
+    values=SS[state_key]
+    options=["fixed","percentage"]
+    label="Deposit terms" if kind=="Invoice" else "Required deposit"
+    mode=st.radio("Deposit method",options,index=options.index(base.get("depositMode","fixed")),
+                  format_func=lambda x:{"fixed":"Fixed amount (CAD)","percentage":"Percentage of total (%)"}[x],
+                  horizontal=True,key=tag+"_deposit_mode")
+    st.caption(f"Project total including HST, after discount: {M.money(project_total)}.")
+    if mode=="percentage":
+        percent=st.number_input(label+" (%)",min_value=0.0,max_value=100.0,
+                                value=values["percentage"],step=5.0,format="%.2f",key=tag+"_deposit_percent")
+        values["percentage"]=float(percent)
+        terms={"depositMode":mode,"depositPercent":float(percent)}
+        terms["deposit"]=float(M.deposit_amount(terms,project_total))
+        st.metric(label,M.money(terms["deposit"]))
+    else:
+        amount=st.number_input(label+" (CAD)",min_value=0.0,value=values["fixed"],
+                               step=100.0,format="%.2f",key=tag+"_deposit_fixed")
+        values["fixed"]=float(amount)
+        terms={"depositMode":mode,"deposit":float(amount)}
+        if M.decimal(amount)>M.decimal(project_total):
+            st.warning("Required deposit exceeds the project total. Reduce the amount before saving.")
+    st.caption("The deposit is part of the project total and is not recorded as a payment until payment is received.")
+    return terms
+
+
 def doc_editor(editing):
     doc=M.doc_by_id(raw_state,editing.get("id")) if editing.get("id") else None
     kind=doc["type"] if doc else "Quote"
@@ -1033,10 +1063,10 @@ def doc_editor(editing):
         with b:
             blue_label("Payment Details")
             payment=st.text_input("Payment type",base.get("payment",c["payment"]),key=tag+"_payment")
-            deposit=st.number_input("Deposit terms (CAD)" if kind=="Invoice" else "Required deposit (CAD)",min_value=0.0,value=float(base.get("deposit",0)),step=100.0,key=tag+"_deposit")
+            deposit_terms=deposit_editor(base,tag,kind,M.calc({"items":items,"discount":discount,"tax":tax})["total"])
         reason=st.text_input("Revision reason",key=tag+"_reason",placeholder="Reason for changing scope or price") if doc else "Initial issue"
     v={"title":title,"client":customer,"address":address,"phone":phone,"email":email,"date":issued.isoformat(),"completion":completion.isoformat(),
-       "due":due,"workTasks":work_tasks,"items":items,"discount":float(discount),"tax":float(tax),"deposit":float(deposit),"notes":notes,"payment":payment,
+       "due":due,"workTasks":work_tasks,"items":items,"discount":float(discount),"tax":float(tax),**deposit_terms,"notes":notes,"payment":payment,
        "company":copy.deepcopy(raw_state["company"]),"reason":reason,"createdAt":M.timestamp()}
     if kind=="Quote":
         v["approximateStart"]=approximate_start.isoformat()

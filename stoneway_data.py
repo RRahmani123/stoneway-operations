@@ -18,7 +18,7 @@ from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-STONEWAY_RELEASE = "10.1"
+STONEWAY_RELEASE = "10.2"
 
 PROJECT_STATUSES = ["Planning", "Scheduled", "In progress", "On hold", "Completed", "Cancelled"]
 TASK_STATUSES = ["Planned", "In progress", "Done", "On hold"]
@@ -178,6 +178,31 @@ def calc(version):
     taxable = subtotal - discount
     tax = cents(taxable * decimal(version.get("tax")) / Decimal(100))
     return {k: float(v) for k, v in {"subtotal": subtotal, "discount": discount, "taxable": taxable, "hst": tax, "total": taxable + tax}.items()}
+
+
+def deposit_amount(version, total=None):
+    """Required deposit in CAD. Percentage mode uses the final tax-inclusive total."""
+    mode=version.get("depositMode","fixed")
+    if mode=="fixed":
+        return cents(version.get("deposit",0))
+    if mode!="percentage":
+        raise ValueError("Choose a fixed amount or percentage for the deposit.")
+    if "depositPercent" not in version:
+        raise ValueError("Enter a deposit percentage.")
+    percent=decimal(version["depositPercent"])
+    if not 0<=percent<=100:
+        raise ValueError("Deposit percentage must be between 0 and 100%.")
+    base=cents(calc(version)["total"] if total is None else total)
+    return cents(base*percent/Decimal(100))
+
+
+def normalize_deposit(version):
+    """Snapshot the computed amount on new revisions, without modifying legacy records."""
+    if "depositMode" in version:
+        version["deposit"]=float(deposit_amount(version))
+        if version["depositMode"]=="fixed":
+            version.pop("depositPercent",None)
+    return version
 
 
 def latest(doc):
@@ -426,7 +451,10 @@ def validate_version(v):
     p = calc(v)
     if not 0 <= decimal(v.get("discount")) <= decimal(p["subtotal"]):
         raise ValueError("Discount must not exceed subtotal.")
-    if not 0 <= decimal(v.get("deposit")) <= decimal(p["total"]):
+    amount=deposit_amount(v,p["total"])
+    if v.get("depositMode","fixed")=="fixed" and not 0 <= decimal(v.get("deposit")) <= decimal(p["total"]):
+        raise ValueError("Required deposit must be between zero and the total.")
+    if not 0<=amount<=decimal(p["total"]):
         raise ValueError("Required deposit must not exceed the total.")
     if v.get("approximateStart"):
         try:
@@ -446,7 +474,7 @@ def create_quote(state, project_id, v):
         raise ValueError(f"This project already has a quotation ({numbers}). Open the existing quote and use New revision.")
     validate_version(v)
     ensure_project_codes(state)
-    v = deepcopy(v)
+    v = normalize_deposit(deepcopy(v))
     v.update(reason="Initial issue", createdAt=timestamp(), company=deepcopy(state["company"]))
     doc = {"id": uid(), "number": next_number(state, "Quote"), "type": "Quote",
            "projectId": project_id, "projectCode": project_by_id(state,project_id)["projectCode"], "status": "Draft", "versions": [v], "payments": [], "statusHistory": []}
@@ -466,7 +494,7 @@ def revise(state, doc_id, v, reason):
         validate_contract_details(v.get("contractDetails"), v)
     if cents(paid(doc)) > cents(calc(v)["total"]):
         raise ValueError("A revised total cannot be less than payments already recorded.")
-    v = deepcopy(v)
+    v = normalize_deposit(deepcopy(v))
     v.update(reason=reason.strip(), createdAt=timestamp(), company=deepcopy(state["company"]))
     doc["versions"].append(v)
     doc["status"] = "Draft"
@@ -498,7 +526,7 @@ def convert(state, doc_id, contract_details=None, expected_revision=None, target
         raise ValueError("A linked document already exists.")
     kind = "Contract" if source["type"] == "Quote" else "Invoice"
     ensure_project_codes(state)
-    v = deepcopy(latest(source))
+    v = normalize_deposit(deepcopy(latest(source)))
     v.update(date=today(), createdAt=timestamp(), reason=f"Converted from {source['number']} R{len(source['versions'])}")
     if kind == "Invoice":
         v["due"] = today(30)
