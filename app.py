@@ -64,6 +64,13 @@ st.markdown("""<style>
 SS = st.session_state
 
 
+def project_label(project):
+    if not project:
+        return "Unavailable project"
+    code=project.get("projectCode")
+    return f"{code} · {project['name']}" if code else project["name"]
+
+
 def setting(name, default=""):
     try:
         return st.secrets.get(name, os.environ.get(name, default))
@@ -79,7 +86,7 @@ if SHARED:
         store = M.Store(str(setting("DATABASE_URL", "")), str(setting("STONEWAY_SQLITE_PATH", "data/stoneway.sqlite3")))
         store.initialize(str(setting("STONEWAY_ADMIN_EMAIL")), str(setting("STONEWAY_ADMIN_PASSWORD")),
                          str(setting("STONEWAY_SEED_DEMO", "0")) == "1")
-        raw_state = store.load()
+        raw_state = store.load_with_project_codes()
     except Exception:
         st.error("Shared mode could not initialize. Verify the database connection and administrator email/password in Streamlit Secrets. A new workspace requires a password of at least 12 characters.")
         st.stop()
@@ -116,6 +123,16 @@ else:
     if "demo_workspace" not in SS:
         SS["demo_workspace"] = M.seed()
     raw_state = SS["demo_workspace"]
+    migrated=copy.deepcopy(raw_state)
+    try:
+        if M.ensure_project_codes(migrated):
+            migrated["revision"] += 1
+            M.encoded_state(migrated)
+            SS["demo_workspace"]=migrated
+            raw_state=migrated
+    except ValueError as exc:
+        st.error(str(exc))
+        st.stop()
     current_user = None
     role = st.sidebar.selectbox("Preview role", ["admin", "employee", "client"],
                                 format_func=lambda r: {"admin": "Administrator", "employee": "Employee", "client": "Client preview"}[r],
@@ -124,7 +141,7 @@ else:
     allowed_ids = []
     if role == "client" and raw_state["projects"]:
         chosen = st.sidebar.selectbox("Preview client project", [p["id"] for p in raw_state["projects"]],
-                                      format_func=lambda pid: M.project_by_id(raw_state,pid)["name"])
+                                      format_func=lambda pid: project_label(M.project_by_id(raw_state,pid)))
         allowed_ids = [chosen]
 
 data = M.scoped(raw_state, role, allowed_ids)
@@ -188,14 +205,14 @@ def all_tasks(projects):
     rows = []
     for p in projects:
         for task in p["tasks"]:
-            rows.append({"Project": p["name"], "Task": task["name"], "Start": task["start"],
+            rows.append({"Project ID": p.get("projectCode","—"), "Project": p["name"], "Task": task["name"], "Start": task["start"],
                          "Finish": task["end"], **({"Assigned":task.get("assignee","")} if not client else {}),
                          "Status":task["status"]})
     return sorted(rows, key=lambda r:r["Start"])
 
 
 def doc_rows(docs):
-    return [{"Document": d["number"], "Client": M.latest(d)["client"], "Project": M.latest(d)["title"],
+    return [{"Project ID": d.get("projectCode","—"), "Document": d["number"], "Client": M.latest(d)["client"], "Project": M.latest(d)["title"],
              "Revision": d.get("currentRevision", len(d["versions"])), "Status": M.doc_status(d),
              "Total": M.money(M.calc(M.latest(d))["total"])} for d in docs]
 
@@ -213,6 +230,14 @@ def open_doc(doc_id):
 
 
 def new_quote(project_id=None):
+    if project_id:
+        existing=M.project_quotes(raw_state,project_id)
+        if len(existing)==1:
+            open_doc(existing[0]["id"])
+            return
+        if existing:
+            go("Quotes",editing=None,selected_doc=existing[0]["id"])
+            return
     go("Quotes", editing={"kind":"Quote","id":None,"project":project_id}, editor_nonce=M.uid())
 
 # Side navigation
@@ -263,7 +288,7 @@ def overview():
         c,d=st.columns(2)
         if c.button("＋ New project",type="primary",width="stretch"):
             go("Projects", project_form=True, selected_project=None)
-        if d.button("＋ New quote",width="stretch"):
+        if d.button("＋ New quote",width="stretch",disabled=not M.projects_without_quotes(raw_state),help="Only projects without a quotation can receive a new quote number."):
             new_quote()
     left,right=st.columns([1.4,1])
     with left:
@@ -274,6 +299,7 @@ def overview():
             with st.container(border=True):
                 a,b=st.columns([3,1])
                 a.markdown(f"**{p['name']}**")
+                a.caption(p.get("projectCode",""))
                 b.caption(p["status"])
                 st.caption(f"{p['client']} · {p['category']}")
                 st.progress(p["progress"]/100,text=f"{p['progress']}% complete")
@@ -298,6 +324,12 @@ def project_editor(old=None):
               "start":M.today(),"end":M.today(30),"status":"Planning","progress":0,"team":"","description":"","tasks":[],"files":[]}
     with st.form("project_edit_"+(p.get("id","new"))):
         st.subheader("Edit project" if old else "New project")
+        st.text_input("Project ID",p.get("projectCode","Assigned automatically on save"),disabled=True,
+                      key="project_code_"+p.get("id","new"))
+        if not old:
+            st.caption(f"New projects receive PRJ-{M.project_year():04d}-NNN. The sequence restarts at 001 each calendar year.")
+        elif p.get("projectCodeBasis")=="legacy_assignment":
+            st.caption("This existing project was assigned its ID when project numbering was introduced; its original creation date was not recorded.")
         a,b=st.columns(2)
         name=a.text_input("Project name",p["name"]);customer=b.text_input("Client name",p["client"])
         address=a.text_input("Project address",p["address"]);category=b.selectbox("Category",M.CATEGORIES,index=M.CATEGORIES.index(p["category"]))
@@ -314,10 +346,17 @@ def project_editor(old=None):
                    "email":email,"phone":phone,"start":start.isoformat(),"end":end.isoformat(),"status":status,
                    "progress":100 if status=="Completed" else int(progress),"team":team,"description":desc}
             if old:
+                existing=M.project_by_id(s,value["id"])
+                if not existing:
+                    raise ValueError("The project is no longer available.")
+                # The permanent reference and creation timestamp cannot be edited.
+                for key in ("projectCode","createdAt","projectCodeBasis","projectCodeAssignedAt"):
+                    if key in existing:value[key]=existing[key]
+                    else:value.pop(key,None)
                 s["projects"]=[value if x["id"]==value["id"] else x for x in s["projects"]]
-            else:s["projects"].insert(0,value)
-            M.event(s,("Updated " if old else "Created ")+name)
-            return value["id"]
+                M.event(s,f"Updated {value.get('projectCode','')} · {name}")
+                return value["id"]
+            return M.create_project(s,value)
         ok,pid=write(mutate,"Project saved.")
         if ok:go("Projects",selected_project=pid,project_form=False)
 
@@ -400,37 +439,37 @@ def projects_page():
     options=[p["id"] for p in data["projects"]]
     select=SS.get("selected_project")
     if select not in options:select=options[0]
-    search=st.text_input("Search projects",placeholder="Project or client",key="project_search") if not client else ""
-    matching=[p for p in data["projects"] if search.lower() in (p["name"]+" "+p["client"]+" "+p["category"]).lower()]
+    search=st.text_input("Search projects",placeholder="Project ID, project or client",key="project_search") if not client else ""
+    matching=[p for p in data["projects"] if search.lower() in (p.get("projectCode","")+" "+p["name"]+" "+p["client"]+" "+p["category"]).lower()]
     if not matching:
         st.info("No matching projects.");return
     cards=st.columns(min(3,len(matching)))
     for j,p in enumerate(matching):
         with cards[j%len(cards)],st.container(border=True):
             st.markdown(f"**{p['name']}**")
-            st.caption(f"{p['client']} · {p['category']}")
+            st.caption(f"{p.get('projectCode','')} · {p['client']} · {p['category']}")
             st.progress(p["progress"]/100,text=f"{p['status']} · {p['progress']}%")
             st.caption("Completion: "+pretty_date(p["end"]))
             if st.button("View project",key="card_"+p["id"],width="stretch"):
                 go("Projects",selected_project=p["id"],project_form=False)
     options=[p["id"] for p in matching]
     select=select if select in options else options[0]
-    pid=st.selectbox("Selected project",options,index=options.index(select),format_func=lambda x:M.project_by_id(data,x)["name"],key="project_picker_"+str(SS.get("nav_epoch",0)))
+    pid=st.selectbox("Selected project",options,index=options.index(select),format_func=lambda x:project_label(M.project_by_id(data,x)),key="project_picker_"+str(SS.get("nav_epoch",0)))
     SS["selected_project"]=pid
     p=M.project_by_id(data,pid)
-    st.divider();st.subheader(p["name"]);st.caption(p["status"]+" · "+p["address"])
+    st.divider();st.subheader(p["name"]);st.caption(p.get("projectCode","")+" · "+p["status"]+" · "+p["address"])
     tabs=st.tabs(["Overview","Schedule","Photos & designs"]+(["Documents"] if admin or client else []))
     with tabs[0]:
         a,b=st.columns([1.5,1])
         a.write(p["description"] or "No description entered.")
         a.progress(p["progress"]/100,text=f"Project progress · {p['progress']}%")
-        b.write("**Client:** "+p["client"]);b.write("**Start:** "+pretty_date(p["start"]));b.write("**Completion:** "+pretty_date(p["end"]))
+        b.write("**Project ID:** "+p.get("projectCode","—"));b.write("**Client:** "+p["client"]);b.write("**Start:** "+pretty_date(p["start"]));b.write("**Completion:** "+pretty_date(p["end"]))
         if not client:b.write("**Team:** "+(p["team"] or "Unassigned"))
         if admin:
             with st.expander("Edit project details"):
                 project_editor(p)
     with tabs[1]:
-        if p["tasks"]:table([{k:v for k,v in row.items() if k!="Project"} for row in all_tasks([p])])
+        if p["tasks"]:table([{k:v for k,v in row.items() if k not in {"Project","Project ID"}} for row in all_tasks([p])])
         else:st.info("No scheduled work yet.")
         if admin:
             with st.expander("Add task"):
@@ -444,8 +483,21 @@ def projects_page():
     if admin or client:
         with tabs[3]:
             docs=[d for d in data["docs"] if d["projectId"]==p["id"]]
-            if admin and st.button("＋ New quote for this project",key="pq_"+pid,type="primary"):
-                new_quote(pid)
+            if admin:
+                quotes=M.project_quotes(raw_state,pid)
+                if not quotes:
+                    if st.button("＋ New quote for this project",key="pq_"+pid,type="primary"):
+                        new_quote(pid)
+                elif len(quotes)==1:
+                    quote=quotes[0]
+                    st.caption(f"Project quotation: {quote['number']} · R{len(quote['versions']):02d}")
+                    a,b=st.columns(2)
+                    if a.button("Open quote "+quote["number"],key="pq_open_"+pid,type="primary",width="stretch"):
+                        open_doc(quote["id"])
+                    if b.button("New quote revision",key="pq_revise_"+pid,width="stretch"):
+                        go("Quotes",editing={"kind":"Quote","id":quote["id"]},editor_nonce=M.uid())
+                else:
+                    st.warning("This project has multiple older quote numbers. No new quote number can be created. Review the existing documents; their records and links have been preserved.")
             if docs:
                 table(doc_rows(docs))
                 doc_id=st.selectbox("Open document",[d["id"] for d in docs],format_func=lambda x:M.doc_by_id(data,x)["number"]+" · "+M.doc_by_id(data,x)["type"],key="project_doc_"+pid)
@@ -462,9 +514,10 @@ def schedule_page():
     rows=all_tasks(data["projects"])
     if not rows:
         st.info("No scheduled work available.");return
-    choices=["All projects"]+[p["name"] for p in data["projects"]]
-    choice=st.selectbox("Project",choices)
-    if choice!="All projects":rows=[r for r in rows if r["Project"]==choice]
+    choices=["All projects"]+[p["projectCode"] for p in data["projects"]]
+    labels={p["projectCode"]:project_label(p) for p in data["projects"]}
+    choice=st.selectbox("Project",choices,format_func=lambda code:labels.get(code,code))
+    if choice!="All projects":rows=[r for r in rows if r["Project ID"]==choice]
     c1,c2=st.columns(2)
     first=c1.date_input("Week beginning",date.today()-timedelta(days=date.today().weekday()))
     last=first+timedelta(days=6)
@@ -477,7 +530,7 @@ def schedule_page():
             for task in rows:
                 if task["Start"]<=day.isoformat()<=task["Finish"]:
                     st.markdown("**"+task["Task"]+"**")
-                    st.caption(task["Project"])
+                    st.caption(task["Project ID"]+" · "+task["Project"])
     st.subheader("All scheduled work")
     table(rows)
     if admin:st.caption("Edit task dates and assignments from Projects → Schedule.")
@@ -545,7 +598,7 @@ def contract_builder(editing):
         return
     nonce=SS.get("editor_nonce","contract")
     chosen=st.selectbox("Accepted quotation",ids,index=ids.index(picked) if picked in ids else 0,
-        format_func=lambda i:M.doc_by_id(raw_state,i)["number"]+" · "+M.latest(M.doc_by_id(raw_state,i))["client"]+" · R"+str(len(M.doc_by_id(raw_state,i)["versions"])).zfill(2),
+        format_func=lambda i:M.doc_by_id(raw_state,i).get("projectCode","")+" · "+M.doc_by_id(raw_state,i)["number"]+" · "+M.latest(M.doc_by_id(raw_state,i))["client"]+" · R"+str(len(M.doc_by_id(raw_state,i)["versions"])).zfill(2),
         key="contract_source_"+nonce)
     quote=M.doc_by_id(raw_state,chosen)
     rev=len(quote["versions"])
@@ -556,11 +609,11 @@ def contract_builder(editing):
     v.update(date=M.today(),due="",reason=f"Converted from {quote['number']} R{rev:02d}")
     default=M.default_contract_details(raw_state,v,quote["projectId"])
     tag=f"contract_{nonce}_{chosen}_{rev}"
-    virtual={"type":"Contract","number":"Assigned on save","sourceNumber":quote["number"],"sourceRevision":rev,
+    virtual={"type":"Contract","number":"Assigned on save","projectCode":quote["projectCode"],"sourceNumber":quote["number"],"sourceRevision":rev,
              "quoteNumber":quote["number"],"versions":[v],"payments":[],"status":"Draft","currentRevision":1}
     with st.container(border=True):
         st.markdown("**"+v["title"]+"**")
-        st.caption(v["client"]+" · "+v["address"])
+        st.caption(quote["projectCode"]+" · "+v["client"]+" · "+v["address"])
         a,b,c=st.columns(3)
         a.metric("Quote",quote["number"]);b.metric("Source revision",f"R{rev:02d}");c.metric("Contract total",M.money(M.calc(v)["total"]))
         st.caption("A new contract number is assigned when saved. The accepted commercial schedule is copied exactly.")
@@ -584,23 +637,48 @@ def doc_editor(editing):
     header("New revision" if doc else "New quotation","Fill in the reference-style document. Totals and the printable preview update as you edit.")
     if st.button("Back to documents"):
         go(page,editing=None)
-    pids=[p["id"] for p in raw_state["projects"]]
-    pid=(doc["projectId"] if doc else editing.get("project")) or pids[0]
-    if pid not in pids:pid=pids[0]
+    if editing.get("id") and not doc:
+        st.warning("The document is no longer available. Return to the document list.")
+        return
     nonce=SS.get("editor_nonce","editor")
-    if not doc:
-        pid=st.selectbox("Linked project",pids,index=pids.index(pid),format_func=lambda x:M.project_by_id(raw_state,x)["name"],key="ed_project_"+nonce)
+    if doc:
+        pid=doc["projectId"]
+        if not M.project_by_id(raw_state,pid):
+            st.error("The linked project is unavailable.")
+            return
+    else:
+        # The dropdown excludes projects that already have a quote, including
+        # quotes saved by another administrator since this editor was opened.
+        eligible=M.projects_without_quotes(raw_state)
+        if not eligible:
+            st.info("All existing projects already have a quote number. Open a quotation and select New revision, or create a new project.")
+            if st.button("View existing quotes"):go("Quotes",editing=None)
+            if st.button("Create another project"):go("Projects",project_form=True)
+            return
+        pids=[p["id"] for p in eligible]
+        requested=editing.get("project")
+        if requested and requested not in pids:
+            existing=M.project_quotes(raw_state,requested)
+            if existing:
+                st.warning("This project already has a quotation. Use its existing quote number.")
+                if st.button("Open existing quotes"):
+                    go("Quotes",editing=None,selected_doc=existing[0]["id"])
+                return
+        pid=st.selectbox("Linked project",pids,index=pids.index(requested) if requested in pids else 0,
+            format_func=lambda x:project_label(M.project_by_id(raw_state,x)),key="ed_project_"+nonce)
+        st.caption("Only projects without a quote appear here. All subsequent changes use revisions of that project's existing quote.")
     project=M.project_by_id(raw_state,pid)
     base=copy.deepcopy(M.latest(doc)) if doc else M.version_for(project,raw_state["company"])
     tag=f"ed_{nonce}_{pid}_{doc['id'] if doc else 'new'}"
     rev=len(doc["versions"])+1 if doc else 1
-    virtual=copy.deepcopy(doc) if doc else {"type":"Quote","number":"Assigned on save","versions":[base],"payments":[],"status":"Draft"}
+    virtual=copy.deepcopy(doc) if doc else {"type":"Quote","number":"Assigned on save","projectCode":project["projectCode"],"versions":[base],"payments":[],"status":"Draft"}
     virtual["currentRevision"]=rev
     with st.container(border=True):
         a,b=st.columns([1.15,1])
         a.markdown("**"+raw_state["company"]["name"]+"**")
         b.markdown("### "+TITLE[kind])
         blue_label("Document Details")
+        st.text_input("Project ID",project["projectCode"],disabled=True,key=tag+"_project_code")
         a,b,c=st.columns(3)
         a.text_input("Document No.",virtual["number"],disabled=True,key=tag+"_number")
         b.text_input("Revision",f"R{rev:02d}",disabled=True,key=tag+"_rev")
@@ -704,13 +782,14 @@ def render_document(doc, read_only=False, widget_prefix=""):
         st.markdown(html_preview(doc,v,visible_rev),unsafe_allow_html=True)
         try:
             pdf=pdf_bytes(doc,v,visible_rev)
-            st.download_button("Download formatted PDF",pdf,file_name=f"{doc['number']}_R{visible_rev:02d}.pdf",mime="application/pdf",key=f"pdf_{scope}_{visible_rev}",width="stretch")
+            st.download_button("Download formatted PDF",pdf,file_name=f"{doc.get('projectCode','Project')}_{doc['number']}_R{visible_rev:02d}.pdf",mime="application/pdf",key=f"pdf_{scope}_{visible_rev}",width="stretch")
         except Exception:
             st.error("PDF rendering failed. Check the document content and retry.")
     with right:
         with st.container(border=True):
             st.subheader("Document workflow")
             st.write(f"**{doc['number']}** · {M.doc_status(doc)}")
+            st.caption("Project ID: "+doc.get("projectCode","—"))
             st.metric("Document total",M.money(M.calc(v)["total"]))
             if doc.get("sourceNumber"):st.caption(f"Source: {doc['sourceNumber']} · R{doc['sourceRevision']:02d}")
             if admin and not read_only and current:
@@ -740,7 +819,7 @@ def render_document(doc, read_only=False, widget_prefix=""):
                 c1,c2=st.columns(2)
                 c1.metric("Received",M.money(M.paid(doc)));c2.metric("Balance",M.money(M.balance(doc)))
                 if doc["payments"]:
-                    table([{"Date":p["date"],"Method":p["method"],"Amount":M.money(p["amount"])} for p in doc["payments"]])
+                    table([{"Project ID":doc.get("projectCode","—"),"Date":p["date"],"Method":p["method"],"Amount":M.money(p["amount"])} for p in doc["payments"]])
                 if admin and not read_only and current and doc["status"]=="Issued" and M.balance(doc)>0:
                     with st.form("payment_"+scope,clear_on_submit=True):
                         amount=st.number_input("Payment amount (CAD)",min_value=.01,max_value=float(M.balance(doc)),value=float(M.balance(doc)),step=.01)
@@ -767,7 +846,7 @@ def docs_page(kind):
             doc_editor(editing)
         return
     label={"Quote":"Quotes","Contract":"Contracts","Invoice":"Invoices"}[kind]
-    header(label,{"Quote":"Create, revise and approve estimates.","Contract":"Agreements converted from accepted quotes.","Invoice":"Issued invoices, payments and outstanding balances."}[kind])
+    header(label,{"Quote":"One quote number per project. Track changes through quotation revisions.","Contract":"Agreements converted from accepted quotes.","Invoice":"Issued invoices, payments and outstanding balances."}[kind])
     docs=[d for d in data["docs"] if d["type"]==kind]
     cols=st.columns(4)
     cols[0].metric("Documents",len(docs));cols[1].metric("Total value",M.money(sum(M.calc(M.latest(d))["total"] for d in docs)))
@@ -777,7 +856,16 @@ def docs_page(kind):
     else:
         cols[2].metric("Drafts",sum(d["status"]=="Draft" for d in docs));cols[3].metric("Accepted" if kind=="Quote" else "Signed",sum(d["status"]==("Accepted" if kind=="Quote" else "Signed") for d in docs))
     if kind=="Quote":
-        if st.button("＋ New quote",type="primary"):new_quote()
+        available=M.projects_without_quotes(raw_state)
+        if st.button("＋ New quote",type="primary",disabled=not available):
+            new_quote()
+        if not available:
+            st.caption("All projects already have quotations." if raw_state["projects"] else "Create a project first.")
+            st.caption("For changes to an existing quote, open it and select New revision.")
+        duplicates=M.duplicate_quote_projects(raw_state)
+        if duplicates:
+            names=", ".join(p["name"] for p in duplicates)
+            st.warning(f"Older duplicate quote numbers exist for: {names}. Existing documents and contract links are preserved; no further quote numbers can be created for these projects. Review those records before issuing further documents.")
     elif kind=="Contract":
         a,b=st.columns(2)
         if a.button("＋ New contract from accepted quote",type="primary"):
@@ -788,19 +876,19 @@ def docs_page(kind):
     if not docs:
         st.info("No documents yet.");return
     a,b=st.columns(2)
-    search=a.text_input("Search documents",key="docsearch_"+kind,placeholder="Number, client or project")
+    search=a.text_input("Search documents",key="docsearch_"+kind,placeholder="Document number, project ID or client")
     statuses=["All"]+sorted({M.doc_status(d) for d in docs})
     status=b.selectbox("Status",statuses,key="docstatus_"+kind)
-    shown=[d for d in docs if search.lower() in (d["number"]+" "+M.latest(d)["client"]+" "+M.latest(d)["title"]).lower() and (status=="All" or M.doc_status(d)==status)]
+    shown=[d for d in docs if search.lower() in (d["number"]+" "+d.get("projectCode","")+" "+M.latest(d)["client"]+" "+M.latest(d)["title"]).lower() and (status=="All" or M.doc_status(d)==status)]
     if not shown:
         st.info("No matching documents.");return
     table(doc_rows(shown))
     ids=[d["id"] for d in shown];sel=SS.get("selected_doc")
     if sel not in ids:sel=ids[0]
-    doc_id=st.selectbox("Open document",ids,index=ids.index(sel),format_func=lambda x:M.doc_by_id(data,x)["number"]+" · "+M.latest(M.doc_by_id(data,x))["client"],key=f"doc_picker_{kind}_{SS.get('nav_epoch',0)}")
+    doc_id=st.selectbox("Open document",ids,index=ids.index(sel),format_func=lambda x:M.doc_by_id(data,x)["number"]+" · "+M.doc_by_id(data,x).get("projectCode","")+" · "+M.latest(M.doc_by_id(data,x))["client"],key=f"doc_picker_{kind}_{SS.get('nav_epoch',0)}")
     SS["selected_doc"]=doc_id
     document=M.doc_by_id(data,doc_id)
-    st.divider();st.subheader(document["number"]+" · "+document["type"])
+    st.divider();st.subheader(document["number"]+" · "+document["type"]);st.caption(document.get("projectCode",""))
     render_document(document)
 
 
@@ -816,7 +904,7 @@ def payments_page():
     ledger=[]
     for d in invoices:
         for p in d["payments"]:
-            ledger.append({"Date":p["date"],"Invoice":d["number"],"Client":M.latest(d)["client"],"Method":p["method"],"Reference":p["reference"],"Amount":M.money(p["amount"])})
+            ledger.append({"Project ID":d.get("projectCode","—"),"Date":p["date"],"Invoice":d["number"],"Client":M.latest(d)["client"],"Method":p["method"],"Reference":p["reference"],"Amount":M.money(p["amount"])})
     st.subheader("Payment ledger")
     if ledger:table(sorted(ledger,key=lambda x:x["Date"],reverse=True))
     else:st.info("No payments recorded yet.")
@@ -852,7 +940,7 @@ def settings_page():
     if not SHARED:
         st.warning("Demo data is per browser session. This is NOT live shared storage or real account authentication.")
         with st.expander("Restore a previous demo backup"):
-            st.caption("Restore a Stoneway v1, v2 or v3 export after an app update. Do not use this demo for confidential client data.")
+            st.caption("Restore a Stoneway export after an app update. Older projects without a recorded creation date receive an ID using the year of first assignment. Do not use this demo for confidential client data.")
             restored=st.file_uploader("Workspace JSON export",type=["json"],key="restore_demo_json")
             ready=st.checkbox("Replace the current demo workspace with the uploaded backup.",key="confirm_demo_restore")
             if st.button("Restore demo backup",disabled=not(restored and ready)):
@@ -874,7 +962,7 @@ def settings_page():
         with st.form("new_user",clear_on_submit=True):
             name=st.text_input("Account name");email=st.text_input("Account email");password=st.text_input("Temporary password (12+ characters)",type="password")
             new_role=st.selectbox("Role",["employee","client"])
-            project_ids=st.multiselect("Projects (client accounts only)",[p["id"] for p in raw_state["projects"] if M.active(p)],format_func=lambda x:M.project_by_id(raw_state,x)["name"])
+            project_ids=st.multiselect("Projects (client accounts only)",[p["id"] for p in raw_state["projects"] if M.active(p)],format_func=lambda x:project_label(M.project_by_id(raw_state,x)))
             submit=st.form_submit_button("Create account",type="primary")
         if submit:
             success_rerun(write(lambda s:M.add_user(s,name,email,password,new_role,project_ids if new_role=="client" else []),"Account created.")[0])

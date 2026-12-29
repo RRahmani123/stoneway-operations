@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 from copy import deepcopy
@@ -13,6 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 PROJECT_STATUSES = ["Planning", "Scheduled", "In progress", "On hold", "Completed", "Cancelled"]
 TASK_STATUSES = ["Planned", "In progress", "Done", "On hold"]
@@ -22,6 +24,8 @@ CATEGORIES = ["Landscaping", "Hardscaping", "Interior renovation", "Exterior ren
 FILE_TYPES = {"image/jpeg", "image/png", "image/webp", "application/pdf"}
 FILE_MAX = 3 * 1024 * 1024
 WORKSPACE_MAX = 28 * 1024 * 1024
+PROJECT_TIMEZONE = ZoneInfo("America/Toronto")
+PROJECT_CODE_RE = re.compile(r"PRJ-(\d{4})-(\d{3,})\Z")
 
 
 # Editable starting point, not a certified legal agreement or prescribed legal notice.
@@ -158,6 +162,7 @@ def active(project):
 def blank():
     return {
         "schema": 1, "revision": 0, "counters": {"Quote": 130, "Contract": 90, "Invoice": 100},
+        "projectCounters": {},
         "company": {"name": "Stoneway Landscaping & Renovation", "phone": "613 890 1000",
                     "email": "info@stonewaylandscape.ca", "hst": "", "address": "",
                     "payment": "E-transfer / Cash / Cheque"},
@@ -169,6 +174,128 @@ def blank():
 def next_number(state, kind):
     state["counters"][kind] += 1
     return f"{kind[0] if kind != 'Invoice' else 'I'}-{state['counters'][kind]:04d}"
+
+
+def project_year(moment=None):
+    """The year of project registration in Stoneway's Ontario business timezone."""
+    if moment is None:
+        return datetime.now(PROJECT_TIMEZONE).year
+    if isinstance(moment, str):
+        moment = datetime.fromisoformat(moment)
+    if isinstance(moment, datetime):
+        if moment.tzinfo is not None:
+            moment = moment.astimezone(PROJECT_TIMEZONE)
+        return moment.year
+    if isinstance(moment, date):
+        return moment.year
+    raise ValueError("Invalid project creation date.")
+
+
+def _project_code_parts(code):
+    match = PROJECT_CODE_RE.fullmatch(code) if isinstance(code, str) else None
+    if not match:
+        raise ValueError("Invalid project reference. Expected PRJ-YYYY-NNN.")
+    year, number = int(match[1]), int(match[2])
+    if not 1 <= year <= 9999 or number < 1 or code != f"PRJ-{year:04d}-{number:03d}":
+        raise ValueError("Invalid project reference sequence.")
+    return str(year).zfill(4), number
+
+
+def _project_counter_index(state):
+    """Validate references and retain the highest ever allocated number for each year."""
+    raw = state.get("projectCounters", {})
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid project number counters.")
+    counters = {}
+    for year, value in raw.items():
+        if not isinstance(year, str) or not re.fullmatch(r"\d{4}",year) or int(year)<1 or type(value) is not int or value<0:
+            raise ValueError("Invalid project number counter.")
+        counters[year] = value
+    used = set()
+    for project in state["projects"]:
+        code = project.get("projectCode")
+        if not code:
+            continue
+        year, number = _project_code_parts(code)
+        if code in used:
+            raise ValueError(f"Duplicate registered project ID {code}. Resolve the records before allocating new IDs.")
+        used.add(code)
+        counters[year] = max(counters.get(year, 0), number)
+    return counters
+
+
+def _allocate_project_code(counters, year):
+    key = f"{int(year):04d}"
+    if not 1 <= int(year) <= 9999:
+        raise ValueError("Invalid project ID year.")
+    counters[key] = counters.get(key, 0) + 1
+    return f"PRJ-{key}-{counters[key]:03d}"
+
+
+def ensure_project_codes(state, assigned_at=None):
+    """One-time forward-compatible upgrade; do not change internal IDs or historical version content.
+
+    Old projects with an actual recorded creation timestamp use that year.
+    Where the older app recorded no creation timestamp, use the year the ID
+    is first assigned, explicitly marking it as a legacy assignment.
+    """
+    changed = False
+    assigned_at = assigned_at or timestamp()
+    counters = _project_counter_index(state)
+    # Legacy projects are stored newest first in ordinary workspaces. Allocate
+    # from the oldest stored position first; never infer creation dates from schedules.
+    for project in reversed(state["projects"]):
+        if project.get("projectCode"):
+            continue
+        recorded = project.get("createdAt")
+        if recorded:
+            try:
+                year = project_year(recorded)
+                basis = "created"
+            except (ValueError,TypeError):
+                year = project_year(assigned_at)
+                basis = "legacy_assignment"
+        else:
+            year = project_year(assigned_at)
+            basis = "legacy_assignment"
+        project["projectCode"] = _allocate_project_code(counters, year)
+        project["projectCodeBasis"] = basis
+        project["projectCodeAssignedAt"] = assigned_at
+        changed = True
+    if state.get("projectCounters") != counters:
+        state["projectCounters"] = counters
+        changed = True
+    codes = {p["id"]: p["projectCode"] for p in state["projects"]}
+    for doc in state["docs"]:
+        expected = codes.get(doc["projectId"])
+        if not expected:
+            raise ValueError("A document references a project that is unavailable.")
+        if doc.get("projectCode") and doc["projectCode"] != expected:
+            raise ValueError("A document's project ID conflicts with its linked project. Review before changing the records.")
+        if not doc.get("projectCode"):
+            doc["projectCode"] = expected
+            changed = True
+    return changed
+
+
+def create_project(state, value, created_at=None):
+    """Allocate the project ID on successful registration, not while filling the form."""
+    if not str(value.get("name","")).strip() or not str(value.get("client","")).strip():
+        raise ValueError("Enter project and client names.")
+    if any(p["id"]==value.get("id") for p in state["projects"]):
+        raise ValueError("This project already exists.")
+    created_at = created_at or timestamp()
+    year = project_year(created_at)
+    ensure_project_codes(state, assigned_at=created_at)
+    project = deepcopy(value)
+    project["id"] = project.get("id") or uid()
+    project["createdAt"] = created_at
+    project["projectCode"] = _allocate_project_code(state["projectCounters"], year)
+    project["projectCodeBasis"] = "created"
+    project["projectCodeAssignedAt"] = created_at
+    state["projects"].insert(0,project)
+    event(state, f"Registered {project['projectCode']} · {project['name']}")
+    return project["id"]
 
 
 def event(state, text):
@@ -192,6 +319,25 @@ def project_by_id(state, project_id):
 
 def doc_by_id(state, doc_id):
     return next((d for d in state["docs"] if d["id"] == doc_id), None)
+
+
+def project_quotes(state, project_id):
+    """Existing quotation series (legacy workspaces may have more than one)."""
+    return [d for d in state["docs"] if d["type"] == "Quote" and d["projectId"] == project_id]
+
+
+def projects_without_quotes(state):
+    """Only projects with no existing quote are eligible to receive a number."""
+    quoted_ids = {d["projectId"] for d in state["docs"] if d["type"] == "Quote"}
+    return [p for p in state["projects"] if p["id"] not in quoted_ids]
+
+
+def duplicate_quote_projects(state):
+    counts = {}
+    for d in state["docs"]:
+        if d["type"] == "Quote":
+            counts[d["projectId"]] = counts.get(d["projectId"], 0) + 1
+    return [p for p in state["projects"] if counts.get(p["id"], 0) > 1]
 
 
 def validate_version(v):
@@ -221,11 +367,16 @@ def validate_version(v):
 def create_quote(state, project_id, v):
     if not project_by_id(state, project_id):
         raise ValueError("Select an existing project.")
+    existing = project_quotes(state, project_id)
+    if existing:
+        numbers = ", ".join(d["number"] for d in existing)
+        raise ValueError(f"This project already has a quotation ({numbers}). Open the existing quote and use New revision.")
     validate_version(v)
+    ensure_project_codes(state)
     v = deepcopy(v)
     v.update(reason="Initial issue", createdAt=timestamp(), company=deepcopy(state["company"]))
     doc = {"id": uid(), "number": next_number(state, "Quote"), "type": "Quote",
-           "projectId": project_id, "status": "Draft", "versions": [v], "payments": [], "statusHistory": []}
+           "projectId": project_id, "projectCode": project_by_id(state,project_id)["projectCode"], "status": "Draft", "versions": [v], "payments": [], "statusHistory": []}
     state["docs"].insert(0, doc)
     event(state, f"Created {doc['number']}")
     return doc["id"]
@@ -273,6 +424,7 @@ def convert(state, doc_id, contract_details=None, expected_revision=None, target
     if any(d.get("sourceId") == doc_id for d in state["docs"]):
         raise ValueError("A linked document already exists.")
     kind = "Contract" if source["type"] == "Quote" else "Invoice"
+    ensure_project_codes(state)
     v = deepcopy(latest(source))
     v.update(date=today(), createdAt=timestamp(), reason=f"Converted from {source['number']} R{len(source['versions'])}")
     if kind == "Invoice":
@@ -285,7 +437,7 @@ def convert(state, doc_id, contract_details=None, expected_revision=None, target
         details = deepcopy(contract_details) if contract_details is not None else default_contract_details(state, v, source["projectId"])
         validate_contract_details(details, v)
         v["contractDetails"] = details
-    document = {"id": uid(), "type": kind, "number": next_number(state, kind), "projectId": source["projectId"],
+    document = {"id": uid(), "type": kind, "number": next_number(state, kind), "projectId": source["projectId"], "projectCode": source["projectCode"],
                 "sourceId": source["id"], "sourceNumber": source["number"], "sourceRevision": len(source["versions"]),
                 "quoteNumber": source["number"] if source["type"] == "Quote" else source.get("quoteNumber", ""),
                 "status": "Draft", "versions": [v], "payments": [], "statusHistory": []}
@@ -315,10 +467,11 @@ def seed():
         ("p-004", "Barrhaven Deck & Fence", "Riley James", "Exterior renovation", "Barrhaven, Ottawa, ON", 0, "Planning", 20, 55, "Jamie"),
     ]
     for pid, name, client, category, address, progress, status, start, end, team in samples:
-        s["projects"].append({"id": pid, "name": name, "client": client, "category": category, "address": address,
+        create_project(s,{"id": pid, "name": name, "client": client, "category": category, "address": address,
                               "email": client.split()[0].lower() + "@example.com", "phone": "", "progress": progress,
                               "status": status, "start": today(start), "end": today(end), "team": team,
                               "description": "Renovation and improvement work. Scope and dates subject to confirmation.", "tasks": [], "files": []})
+    s["projects"].reverse()
     tasks = [
         ("p-001", "Site preparation", -7, -5, "Alex", "Done"),
         ("p-001", "Vinyl flooring installation", -3, 3, "Sam", "In progress"),
@@ -501,6 +654,7 @@ def restore_demo_backup(content):
             validate_contract_terms(state["contractTemplate"])
         else:state["contractTemplate"]=deepcopy(DEFAULT_CONTRACT_TERMS)
         state["users"]=[]  # exports never contain credentials
+        ensure_project_codes(state)
         state["revision"]=int(state.get("revision",0))+1
         encoded_state(state)
     except (KeyError, TypeError, AttributeError, IndexError, OverflowError) as exc:
@@ -541,8 +695,21 @@ class Store:
             raise RuntimeError("Workspace has not been initialized.")
         return json.loads(r[0])
 
+    def load_with_project_codes(self):
+        for _ in range(5):
+            state = self.load()
+            if not ensure_project_codes(state):
+                return state
+            try:
+                return self.save(state, state["revision"])
+            except ValueError as exc:
+                if "Another administrator updated" not in str(exc):
+                    raise
+        raise ValueError("Another administrator is updating project IDs. Refresh and try again.")
+
     def save(self, new_state, expected_revision):
         state = deepcopy(new_state)
+        ensure_project_codes(state)
         state["revision"] = expected_revision + 1
         raw = encoded_state(state)
         param = "%s" if self.pg else "?"

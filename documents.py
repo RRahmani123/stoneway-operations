@@ -32,7 +32,7 @@ def pretty_date(value):
 def detail_rows(doc, version, rev):
     kind = doc["type"]
     quote = doc["number"] if kind == "Quote" else doc.get("quoteNumber") or (doc.get("sourceNumber") if kind == "Contract" else "")
-    rows = [("Quote No.", quote or "—")]
+    rows = [("Project ID", doc.get("projectCode") or "—"), ("Quote No.", quote or "—")]
     if kind != "Quote":
         rows.append(("Contract No.", doc["number"] if kind == "Contract" else doc.get("sourceNumber", "—")))
     if kind == "Invoice":
@@ -83,9 +83,9 @@ def html_table(rows, klass=""):
 def agreement_page_html(doc, v, rev):
     details = v.get("contractDetails")
     company = v.get("company") or {}
-    ref = f"{doc['number']} · R{rev:02d} · Quote {doc.get('quoteNumber') or doc.get('sourceNumber') or '—'} / R{doc.get('sourceRevision', 1):02d}"
+    ref = f"{doc.get('projectCode') or '—'} · {doc['number']} · R{rev:02d} · Quote {doc.get('quoteNumber') or doc.get('sourceNumber') or '—'} / R{doc.get('sourceRevision', 1):02d}"
     if not details:
-        return '<article class="sw-paper sw-agreement"><div class="sw-paper-heading"><span>Contract Agreement</span><strong>Terms and Conditions</strong></div><p>Terms and conditions were not recorded in this legacy revision. Create a new revision to add them.</p></article>'
+        return f'<article class="sw-paper sw-agreement"><div class="sw-paper-heading"><span>Contract Agreement</span><strong>Terms and Conditions</strong></div><div class="sw-agreement-reference">{e(ref)}</div><p>Terms and conditions were not recorded in this legacy revision. Create a new revision to add them.</p></article>'
     clauses = "".join(f'<section class="sw-clause"><strong>{i}. {e(term["title"])}</strong><p>{e(term["body"])}</p></section>' for i,term in enumerate(details.get("terms", []),1))
     extra = '<section class="sw-clause"><strong>Special conditions / project-specific details</strong><p>'+e(details["specialConditions"])+'</p></section>' if details.get("specialConditions") else ""
     def sign_block(label,name,role):
@@ -163,7 +163,7 @@ def _quote_layout(doc, v, rev):
     top=Table([[left,logo]],colWidths=[250,300],hAlign="LEFT")
     top.setStyle(TableStyle(no_padding + [("VALIGN",(0,0),(-1,-1),"MIDDLE")]))
     first_head=[head(False),Spacer(1,10),top,Spacer(1,10)]
-    reference = f"Quote {doc['number']} | Revision R{rev:02d} | {v.get('client','')}"
+    reference = f"{doc.get('projectCode') or '—'} | Quote {doc['number']} | Revision R{rev:02d} | {v.get('client','')}"
     later_head=[head(True),Spacer(1,8),p(reference,bold),Spacer(1,3),p(v.get("title")),Spacer(1,12)]
 
     def row_values(row):
@@ -352,7 +352,7 @@ def _quote_html(doc,v,rev):
             <div class="sw-recipient">RECIPIENT</div>{html_table(recipient_rows(v),"recipient")}</div>
             <div class="sw-wordmark"><div class="sw-mark"><i></i><b></b><em></em></div><strong>STONEWAY</strong><small>LANDSCAPE &amp; RENOVATION</small></div></div>'''
         else:
-            heading+=f'<div style="font-size:12px;margin:0 0 12px"><b>Quote {e(doc["number"])} | Revision R{rev:02d} | {e(v.get("client"))}</b><div>{e(v.get("title"))}</div></div>'
+            heading+=f'<div style="font-size:12px;margin:0 0 12px"><b>{e(doc.get("projectCode") or "—")} | Quote {e(doc["number"])} | Revision R{rev:02d} | {e(v.get("client"))}</b><div>{e(v.get("title"))}</div></div>'
         rows=[]
         for row in page["rows"]:
             if row.get("blank"):
@@ -373,7 +373,7 @@ def _quote_html(doc,v,rev):
                 extra=f'<div style="margin-top:13px">{note}</div>'
         cont="Continued on next page" if index<len(pages) else ""
         footer=f'''<div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;border-top:1px solid #5d6670;margin-top:22px;padding-top:7px;font-size:10px;color:#5d6670">
-        <span>{e(doc["number"])} | R{rev:02d} | Quotation</span><span>{cont}</span><span>Page {index} of {len(pages)}</span></div>'''
+        <span>{e(doc.get("projectCode") or "—")} | {e(doc["number"])} | R{rev:02d} | Quotation</span><span>{cont}</span><span>Page {index} of {len(pages)}</span></div>'''
         result.append(f'<article class="sw-paper">{heading}{item_html}{extra}{footer}</article>')
     return "".join(result)
 
@@ -394,7 +394,7 @@ def _quote_pdf(doc,v,rev):
         canvas.setStrokeColor(colors.HexColor(BORDER));canvas.setLineWidth(.5)
         canvas.line(31,30,581,30)
         canvas.setFillColor(colors.HexColor(BORDER));canvas.setFont("Helvetica",8)
-        canvas.drawString(31,16,f"{doc['number']} | R{rev:02d} | Quotation")
+        canvas.drawString(31,16,f"{doc.get('projectCode') or '—'} | {doc['number']} | R{rev:02d}")
         if index<len(pages):
             canvas.drawCentredString(306,16,"Continued on next page")
         canvas.drawRightString(581,16,f"Page {index} of {len(pages)}")
@@ -428,7 +428,7 @@ def pdf_bytes(doc, v, rev):
         return _quote_pdf(doc,v,rev)
     company = v.get("company") or {}
     buf = BytesIO()
-    pdf = SimpleDocTemplate(buf, pagesize=letter, rightMargin=31, leftMargin=31, topMargin=28, bottomMargin=34 if doc["type"] == "Contract" else 28,
+    pdf = SimpleDocTemplate(buf, pagesize=letter, rightMargin=31, leftMargin=31, topMargin=28, bottomMargin=34,
                             title=f"{doc['number']} R{rev:02d}", author=company.get("name","Stoneway"))
     width = 550
     blue, green, edge = colors.HexColor(BLUE), colors.HexColor(GREEN), colors.HexColor(BORDER)
@@ -466,7 +466,7 @@ def pdf_bytes(doc, v, rev):
     logo.add(Rect(136,61,10,12,fillColor=green,strokeColor=None))
     logo.add(String(140,26,"STONEWAY",fontName="Helvetica-Bold",fontSize=36,fillColor=green,textAnchor="middle"))
     logo.add(String(140,8,"LANDSCAPE & RENOVATION",fontName="Helvetica-Bold",fontSize=12,fillColor=colors.HexColor("#15212a"),textAnchor="middle"))
-    left=[tbl(detail_rows(doc,v,rev),[112,126] if doc["type"]=="Quote" else [90,148]),Spacer(1,6),p("RECIPIENT",bold),Spacer(1,3),tbl(recipient_rows(v),[72,166])]
+    left=[tbl(detail_rows(doc,v,rev),[100,138]),Spacer(1,6),p("RECIPIENT",bold),Spacer(1,3),tbl(recipient_rows(v),[72,166])]
     top=Table([[left,logo]],colWidths=[250,300],hAlign="LEFT")
     top.setStyle(TableStyle([("VALIGN",(0,0),(-1,-1),"MIDDLE"),("LEFTPADDING",(0,0),(-1,-1),0),("RIGHTPADDING",(0,0),(-1,-1),0),("TOPPADDING",(0,0),(-1,-1),0),("BOTTOMPADDING",(0,0),(-1,-1),0)]))
     story.extend([top,Spacer(1,10)])
@@ -496,7 +496,7 @@ def pdf_bytes(doc, v, rev):
         term_heading=ParagraphStyle("TermHead",parent=normal,fontName="Helvetica-Bold",fontSize=15,leading=18,textColor=blue)
         term_title=ParagraphStyle("ClauseTitle",parent=normal,fontName="Helvetica-Bold",fontSize=10,leading=12,spaceAfter=1.5,textColor=blue)
         term_body=ParagraphStyle("ClauseText",parent=normal,fontSize=9.4,leading=11.8,spaceAfter=2)
-        agreement_ref=f"{doc['number']} · R{rev:02d}   |   Quote {doc.get('quoteNumber') or doc.get('sourceNumber') or '—'} / R{doc.get('sourceRevision',1):02d}"
+        agreement_ref=f"{doc.get('projectCode') or '—'} | {doc['number']} · R{rev:02d}   |   Quote {doc.get('quoteNumber') or doc.get('sourceNumber') or '—'} / R{doc.get('sourceRevision',1):02d}"
         story += [p(company.get("name","Stoneway Landscaping & Renovation"),bold),Spacer(1,5),p("Terms and Conditions",term_heading),Spacer(1,5),p(agreement_ref,bold),p(f"{v.get('title','')} · {v.get('client','')}"),Spacer(1,6)]
         if not details:
             story.append(p("Terms and conditions were not recorded in this legacy revision. Create a new revision to add them.",term_body))
@@ -526,14 +526,12 @@ def pdf_bytes(doc, v, rev):
             sign=Table([[signature_block("CLIENT",details.get("clientSignatory") or v.get("client"),"Client / authorized signatory"),signature_block("COMPANY",details.get("companySignatory"),details.get("companyTitle") or "Authorized representative")]],colWidths=[275,275])
             sign.setStyle(TableStyle([("VALIGN",(0,0),(-1,-1),"TOP"),("LEFTPADDING",(0,0),(-1,-1),0),("RIGHTPADDING",(0,0),(-1,-1),0),("TOPPADDING",(0,0),(-1,-1),0),("BOTTOMPADDING",(0,0),(-1,-1),0)]))
             story.append(KeepTogether([Spacer(1,5),p("Agreement and acceptance",term_title),p("The parties acknowledge the commercial schedule, referenced quotation revision and terms and conditions forming this agreement. Sign below to indicate acceptance.",term_body),Spacer(1,7),sign]))
-        def contract_footer(canvas, document):
-            canvas.saveState()
-            canvas.setStrokeColor(edge);canvas.setLineWidth(.35);canvas.line(31,24,581,24)
-            canvas.setFont("Helvetica",8);canvas.setFillColor(edge)
-            canvas.drawString(31,13,f"{doc['number']} | R{rev:02d} | Contract Agreement")
-            canvas.drawRightString(581,13,f"Page {document.page}")
-            canvas.restoreState()
-        pdf.build(story,onFirstPage=contract_footer,onLaterPages=contract_footer)
-    else:
-        pdf.build(story)
+    def document_footer(canvas, document):
+        canvas.saveState()
+        canvas.setStrokeColor(edge);canvas.setLineWidth(.35);canvas.line(31,24,581,24)
+        canvas.setFont("Helvetica",8);canvas.setFillColor(edge)
+        canvas.drawString(31,13,f"{doc.get('projectCode') or '—'} | {doc['number']} | R{rev:02d} | {TITLE[doc['type']]}")
+        canvas.drawRightString(581,13,f"Page {document.page}")
+        canvas.restoreState()
+    pdf.build(story,onFirstPage=document_footer,onLaterPages=document_footer)
     return buf.getvalue()
