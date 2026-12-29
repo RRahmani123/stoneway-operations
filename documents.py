@@ -15,7 +15,7 @@ from reportlab.platypus import Image as PDFImage
 from reportlab.lib.utils import ImageReader
 from stoneway_data import calc, money, paid, balance, latest, decimal, grouped_work, line_amount, task_amount, deposit_amount
 
-STONEWAY_RELEASE = "11.2"
+STONEWAY_RELEASE = "11.3"
 
 BLUE = "#226eae"
 GREEN = "#81b43b"
@@ -117,13 +117,20 @@ def agreement_page_html(doc, v, rev):
     if not details:
         return f'<article class="sw-paper sw-agreement"><div class="sw-paper-heading"><span>Contract Agreement</span><strong>Terms and Conditions</strong></div><div class="sw-agreement-reference">{e(ref)}</div><p>Terms and conditions were not recorded in this legacy revision. Create a new revision to add them.</p></article>'
     clauses = "".join(f'<section class="sw-clause"><strong>{i}. {e(term["title"])}</strong><p>{e(term["body"])}</p></section>' for i,term in enumerate(details.get("terms", []),1))
+    particulars=""
+    if details.get("projectType") or details.get("invoiceDays") or details.get("paymentSchedule"):
+        rows=[]
+        if details.get("projectType"):rows.append(("Project type",details["projectType"]))
+        if details.get("invoiceDays"):rows.append(("Invoice payment period",f"Net {details['invoiceDays']} calendar days from receipt, subject to law"))
+        if details.get("paymentSchedule"):rows.append(("Payment schedule",details["paymentSchedule"]))
+        particulars='<div class="sw-clause">'+html_table(rows)+'</div>'
     extra = '<section class="sw-clause"><strong>Special conditions / project-specific details</strong><p>'+e(details["specialConditions"])+'</p></section>' if details.get("specialConditions") else ""
     def sign_block(label,name,role):
         return f'<div class="sw-sign-block"><div class="sw-blue-title">{e(label)}</div><div class="sw-sign-name"><b>{e(name or "Printed name: ____________________")}</b><br>{e(role)}</div><div class="sw-sign-line">Signature</div><div class="sw-date-line">Date</div></div>'
     return f"""<article class="sw-paper sw-agreement">
       <div class="sw-paper-heading"><span>{e(company.get('name','Stoneway Landscaping & Renovation'))}</span><strong>Terms and Conditions</strong></div>
       <div class="sw-agreement-reference">{e(ref)}<br>{e(v.get('title'))} · {e(v.get('client'))}<br>Planned start: {e(pretty_date(details.get('startDate')))} &nbsp; | &nbsp; Target completion: {e(pretty_date(v.get('completion')))}</div>
-      {clauses}{extra}
+      {particulars}{clauses}{extra}
       <section class="sw-agreement-accept"><strong>Agreement and acceptance</strong><p>The parties acknowledge the commercial schedule, referenced quotation revision, and terms and conditions forming this agreement. Sign below to indicate acceptance.</p>
       <div class="sw-signature-grid">{sign_block("CLIENT",details.get("clientSignatory") or v.get("client"),"Client / authorized signatory")}{sign_block("COMPANY",details.get("companySignatory"),details.get("companyTitle") or "Authorized representative")}</div></section>
     </article>"""
@@ -621,8 +628,8 @@ def pdf_bytes(doc, v, rev):
         story.append(PageBreak())
         details=v.get("contractDetails")
         term_heading=ParagraphStyle("TermHead",parent=normal,fontName="Helvetica-Bold",fontSize=15,leading=18,textColor=blue)
-        term_title=ParagraphStyle("ClauseTitle",parent=normal,fontName="Helvetica-Bold",fontSize=10,leading=12,spaceAfter=1.5,textColor=blue)
-        term_body=ParagraphStyle("ClauseText",parent=normal,fontSize=9.4,leading=11.8,spaceAfter=2)
+        term_title=ParagraphStyle("ClauseTitle",parent=normal,fontName="Helvetica-Bold",fontSize=10.5,leading=13,spaceAfter=2,textColor=blue)
+        term_body=ParagraphStyle("ClauseText",parent=normal,fontSize=10,leading=13,spaceAfter=3)
         agreement_ref=f"{doc.get('projectCode') or '—'} | {doc['number']} · R{rev:02d}   |   Quote {doc.get('quoteNumber') or doc.get('sourceNumber') or '—'} / R{doc.get('sourceRevision',1):02d}"
         story += [p(company.get("name","Stoneway Landscaping & Renovation"),bold),Spacer(1,5),p("Terms and Conditions",term_heading),Spacer(1,5),p(agreement_ref,bold),p(f"{v.get('title','')} · {v.get('client','')}"),Spacer(1,6)]
         if not details:
@@ -634,6 +641,13 @@ def pdf_bytes(doc, v, rev):
             story.append(sign)
         else:
             story += [p(f"Planned start: {pretty_date(details.get('startDate'))}    |    Target completion: {pretty_date(v.get('completion'))}",bold),Spacer(1,9)]
+            particulars=[]
+            if details.get("projectType"):particulars.append(("Project type",details["projectType"]))
+            if details.get("invoiceDays"):particulars.append(("Invoice payment period",f"Net {details['invoiceDays']} calendar days from receipt, subject to law"))
+            if details.get("paymentSchedule"):particulars.append(("Payment schedule",details["paymentSchedule"]))
+            if particulars:
+                story.append(tbl(particulars,[148,402]))
+                story.append(Spacer(1,9))
             for idx,term in enumerate(details.get("terms",[]),1):
                 # Keep the clause heading with the initial text; long clauses can flow to a later page.
                 h=ParagraphStyle(f"ClauseHead{idx}",parent=term_title,keepWithNext=True)
@@ -643,7 +657,7 @@ def pdf_bytes(doc, v, rev):
                 story += [p("Special conditions / project-specific details",h),p(details["specialConditions"],term_body),Spacer(1,5)]
             def signature_block(label,name,role):
                 rows=[[p(label,white)],[p(name or "Printed name: ____________________",bold)],[p(role)],[p("Signature",normal)],[p("Date",normal)]]
-                block=Table(rows,colWidths=[262],rowHeights=[21,None,None,34,30],hAlign="LEFT")
+                block=Table(rows,colWidths=[262],rowHeights=[21,None,None,48,30],hAlign="LEFT")
                 block.setStyle(TableStyle([("BACKGROUND",(0,0),(0,0),blue),("BOX",(0,0),(-1,-1),.55,edge),
                     ("LINEABOVE",(0,3),(0,3),.5,edge),("LINEABOVE",(0,4),(0,4),.5,edge),
                     ("LEFTPADDING",(0,0),(-1,-1),8),("RIGHTPADDING",(0,0),(-1,-1),8),

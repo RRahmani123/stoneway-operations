@@ -12,7 +12,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-APP_RELEASE = "11.2"
+APP_RELEASE = "11.3"
 
 _logo_asset=Path(__file__).resolve().with_name("stoneway_logo.jpg")
 st.set_page_config(page_title="Stoneway Operations", page_icon=str(_logo_asset) if _logo_asset.is_file() else "🌿", layout="wide", initial_sidebar_state="expanded")
@@ -21,7 +21,7 @@ st.set_page_config(page_title="Stoneway Operations", page_icon=str(_logo_asset) 
 def deployment_mismatch(filename):
     # Stop before reading or changing workspace data if the code bundle is mixed.
     st.error(f"Stoneway V{APP_RELEASE}: incompatible or missing {filename}.")
-    st.write("Upload app.py, documents.py, managed_auth.py and stoneway_logo.jpg from the V11.2 update ZIP to the root of your V11.1 repository. Retain V11.1 stoneway_data.py and V11.0 requirements.txt. Do not upload the ZIP itself or create an extra folder.")
+    st.write("Upload app.py, stoneway_data.py and documents.py from the V11.3 update ZIP to the root of your V11.2 repository. Retain V11.2 managed_auth.py and stoneway_logo.jpg, and V11.0 requirements.txt. Do not upload the ZIP itself or create an extra folder.")
     st.write("After Streamlit finishes updating, reboot the app if the message remains. If using demo mode, export your workspace backup before rebooting when possible.")
     st.stop()
 
@@ -33,7 +33,7 @@ except ModuleNotFoundError as exc:
         raise
     deployment_mismatch("stoneway_data.py")
 
-if getattr(M,"STONEWAY_RELEASE",None)!="11.1" or not all(
+if getattr(M,"STONEWAY_RELEASE",None)!=APP_RELEASE or not all(
         callable(getattr(M,name,None)) for name in ("editor_work","grouped_work","line_amount","task_amount","deposit_amount","normalize_deposit")) or not getattr(M,"WORK_UNITS",None):
     deployment_mismatch("stoneway_data.py")
 
@@ -59,7 +59,7 @@ except ModuleNotFoundError as exc:
     if exc.name!="managed_auth":
         raise
     deployment_mismatch("managed_auth.py")
-if getattr(A,"STONEWAY_RELEASE",None)!=APP_RELEASE:
+if getattr(A,"STONEWAY_RELEASE",None)!="11.2":
     deployment_mismatch("managed_auth.py")
 
 
@@ -205,7 +205,10 @@ else:
     raw_state = SS["demo_workspace"]
     migrated=copy.deepcopy(raw_state)
     try:
-        if M.ensure_project_codes(migrated):
+        changed=M.ensure_project_codes(migrated)
+        if M.ensure_contract_template(migrated):
+            changed=True
+        if changed:
             migrated["revision"] += 1
             M.encoded_state(migrated)
             SS["demo_workspace"]=migrated
@@ -958,11 +961,45 @@ def contract_fields(details,tag,version,editable_completion=False):
     rep=b.text_input("Company representative name",details.get("companySignatory",""),key=tag+"_company_sign",max_chars=160,placeholder="Name of authorized signatory")
     rep_title=b.text_input("Company representative title",details.get("companyTitle","Authorized representative"),key=tag+"_company_title",max_chars=160)
     a.caption("Both parties sign and date the printed or downloaded agreement; this version does not capture electronic signatures.")
+    st.markdown("**Payment particulars**")
+    kinds=["Unspecified (legacy)"]+M.CONTRACT_PROJECT_TYPES if not details.get("projectType") else M.CONTRACT_PROJECT_TYPES
+    current_type=details.get("projectType") or "Unspecified (legacy)"
+    if current_type not in kinds:current_type=kinds[0]
+    a,b=st.columns(2)
+    project_type=a.selectbox("Client / project type",kinds,index=kinds.index(current_type),key=tag+"_project_type")
+    invoice_days=None
+    if project_type in M.CONTRACT_PROJECT_TYPES:
+        suggested=details.get("invoiceDays") if project_type==details.get("projectType") else None
+        if type(suggested) is not int or not 1<=suggested<=90:suggested=M.CONTRACT_PAYMENT_DAYS[project_type]
+        invoice_days=int(b.number_input("Invoice payment period (calendar days)",1,90,suggested,key=tag+"_invoice_days_"+project_type))
+        if invoice_days>28:
+            st.warning("Use a term over 28 days only where Ontario Construction Act prompt-payment requirements do not apply and the parties agree.")
+        if project_type=="Residential":
+            st.caption("Residential default: Net 7, subject to applicable statutory payment, notice and holdback rights. Ontario recommends modest deposits (typically no more than 10% for home renovations).")
+            if float(M.deposit_amount(version))>float(M.calc(version)["total"])*.1+.005:
+                st.warning("The required residential deposit exceeds 10% of the price. Review the amount against the accepted quotation and the Ontario consumer guidance before signing.")
+        else:
+            st.caption("Commercial default: Net 28. Net 30 only if legally permitted; check whether the Construction Act applies.")
+    else:
+        b.caption("Existing agreement: no new structured payment period unless a type is selected.")
+    payment_schedule=st.text_area("Payment schedule / milestones",details.get("paymentSchedule",""),height=100,key=tag+"_payment_schedule",max_chars=4500,
+        placeholder="State deposit, specific milestone amounts or percentages, and timing of progress/final invoices.")
     with st.expander("Terms and conditions — editable clauses",expanded=False):
+        if st.button("Load current company terms",key=tag+"_load_company_terms"):
+            SS[tag+"_clause_rows"]=[{"id":M.uid(),**copy.deepcopy(t)} for t in M.contract_template(raw_state)]
+            st.rerun()
         terms=clause_editor(details.get("terms") or M.DEFAULT_CONTRACT_TERMS,tag)
     special=st.text_area("Special conditions / project-specific details",details.get("specialConditions",""),height=125,key=tag+"_special",max_chars=4500,
-        placeholder="Add agreed warranty, payment milestones, specific permit duties, required notices, exclusions or other project-specific terms.")
-    return {"startDate":start.isoformat(),"clientSignatory":client_name.strip(),"companySignatory":rep.strip(),"companyTitle":rep_title.strip(),"terms":terms,"specialConditions":special.strip()}
+        placeholder="Enter specific warranty, materials/exclusions, permit duties, subcontractors, contracting place and names of soliciting/negotiating staff, and the applicable prescribed notices.")
+    if project_type=="Residential":
+        st.info("Before signing, complete the required business address, agreement date and place, specific warranty, subcontractors, payment milestones, and any required statutory cancellation notice. The terms template is not the prescribed notice. Provide a retainable signed copy to the client.")
+        st.markdown("[Ontario home renovation contract requirements](https://www.ontario.ca/page/guide-home-renovation-and-roofing-businesses) · [General Regulation, O. Reg. 17/05](https://www.ontario.ca/laws/regulation/050017)")
+    result={"startDate":start.isoformat(),"clientSignatory":client_name.strip(),"companySignatory":rep.strip(),"companyTitle":rep_title.strip(),"terms":terms,"specialConditions":special.strip()}
+    if project_type in M.CONTRACT_PROJECT_TYPES:
+        result.update(projectType=project_type,invoiceDays=invoice_days,paymentSchedule=payment_schedule.strip())
+    elif payment_schedule.strip():
+        result["paymentSchedule"]=payment_schedule.strip()
+    return result
 
 
 def contract_builder(editing):
@@ -990,7 +1027,7 @@ def contract_builder(editing):
         st.warning("The quotation has a different accepted revision. Return to Quotes and review that revision first.")
         return
     v=copy.deepcopy(M.latest(quote))
-    v.update(date=M.today(),due="",reason=f"Converted from {quote['number']} R{rev:02d}")
+    v.update(date=M.today(),due="",reason=f"Converted from {quote['number']} R{rev:02d}",company=copy.deepcopy(raw_state["company"]))
     default=M.default_contract_details(raw_state,v,quote["projectId"])
     tag=f"contract_{nonce}_{chosen}_{rev}"
     virtual={"type":"Contract","number":"Assigned on save","projectCode":quote["projectCode"],"sourceNumber":quote["number"],"sourceRevision":rev,
@@ -1005,7 +1042,9 @@ def contract_builder(editing):
     v["contractDetails"]=details
     with st.expander("Contract agreement preview",expanded=True):
         st.markdown(html_preview(virtual,v,1),unsafe_allow_html=True)
-    st.warning("Sample terms are not a legally reviewed contract. Review project-specific requirements and any prescribed consumer notices before issuing or signing.")
+    if not v["company"].get("address","").strip():
+        st.warning("Complete your legal business name and physical business address in Company settings before signing. They are included in the agreement snapshot.")
+    st.warning("The revised terms are a draft business template, not a lawyer-approved contract. Complete project-specific requirements and prescribed notices before issuing or signing.")
     if st.button("Create contract agreement",type="primary",key=tag+"_create"):
         ok,new_id=write(lambda state:M.convert(state,chosen,details,expected_revision=rev,target_completion=v["completion"]),"Contract agreement created.")
         if ok:go("Contracts",editing=None,selected_doc=new_id)
@@ -1520,7 +1559,11 @@ def settings_page():
     st.subheader("Standard contract terms")
     st.caption("These editable clauses are copied into newly created agreements. Existing contracts and revisions do not change when the template is updated.")
     with st.expander("Edit reusable terms and conditions"):
-        terms=clause_editor(M.contract_template(raw_state),"company_template_"+str(raw_state.get("revision",0)))
+        template_tag="company_template_"+str(raw_state.get("revision",0))
+        if st.button("Load revised Stoneway default terms for review",key=template_tag+"_load_default"):
+            SS[template_tag+"_clause_rows"]=[{"id":M.uid(),**copy.deepcopy(t)} for t in M.DEFAULT_CONTRACT_TERMS]
+            st.rerun()
+        terms=clause_editor(M.contract_template(raw_state),template_tag)
         if st.button("Save contract terms template",type="primary"):
             def update_terms(state):
                 M.validate_contract_terms(terms)

@@ -18,7 +18,7 @@ from pathlib import Path
 from uuid import uuid4, UUID
 from zoneinfo import ZoneInfo
 
-STONEWAY_RELEASE = "11.1"
+STONEWAY_RELEASE = "11.3"
 
 PROJECT_STATUSES = ["Planning", "Scheduled", "In progress", "On hold", "Completed", "Cancelled"]
 TASK_STATUSES = ["Planned", "In progress", "Done", "On hold"]
@@ -48,7 +48,7 @@ PROJECT_CODE_RE = re.compile(r"PRJ-(\d{4})-(\d{3,})\Z")
 
 
 # Editable starting point, not a certified legal agreement or prescribed legal notice.
-DEFAULT_CONTRACT_TERMS = [
+LEGACY_DEFAULT_CONTRACT_TERMS = [
     {"title": "Scope of work and materials", "body": "The accepted quotation and commercial schedule define the work, included materials and exclusions. Work or materials not expressly included are outside the scope unless approved in writing."},
     {"title": "Contract price and payments", "body": "The commercial page lists the price, taxes and required deposit. Received deposits are credited against the price. Unless stated otherwise in the special conditions, the balance is due on completion, subject to applicable statutory holdbacks and approved changes."},
     {"title": "Changes and additional work", "body": "Changes to scope, materials, price or schedule require written agreement by both parties before proceeding. Additional work must identify its cost and schedule effect."},
@@ -61,9 +61,46 @@ DEFAULT_CONTRACT_TERMS = [
 ]
 
 
+DEFAULT_CONTRACT_TERMS = [
+    {"title": "Agreement, quotation and scope", "body": "Stoneway Landscaping & Renovation (Stoneway) and the Client agree to the work, quantities, specifications, materials, exclusions and price in this agreement and its referenced accepted quotation. Unless otherwise stated in the quotation, Stoneway's normal quotation validity is seven calendar days including its issue date; an expired quotation must be reconfirmed in writing. Discounts expire as specified in the quotation. This agreement is effective when signed by both parties, subject to applicable rights of cancellation. The required deposit is payable before mobilization as agreed."},
+    {"title": "Contract price, deposit and payment schedule", "body": "All amounts are in Canadian dollars. The commercial schedule sets the contract price, applicable taxes and required deposit. The deposit is part of, not additional to, the contract price and is credited when actually received. Payment is by the methods stated on the commercial schedule. Progress payments relate to the agreed milestones or measured work completed, not to unperformed work. The final invoice reflects the agreed work, approved changes and actual payments received, subject to statutory holdbacks and valid disputes."},
+    {"title": "Invoice payment terms and statutory holdback", "body": "The invoice payment period stated in this agreement runs from receipt of the relevant invoice. The usual periods are seven calendar days for residential projects and 28 calendar days for commercial projects; Net 30 may be agreed for a commercial project only where permitted by law. Where Ontario's Construction Act applies, its proper-invoice, prompt-payment, notice of non-payment, holdback (including the applicable 10% statutory holdback), release and other mandatory requirements govern. Pay undisputed amounts when due; lawful holdbacks and disputed amounts are not late payments."},
+    {"title": "Late payments and suspension", "body": "Stoneway may charge simple interest of 2% per month (24% per annum, not compounded) on undisputed amounts that are lawfully overdue, to the extent permitted by law. Interest does not accrue on amounts lawfully withheld or before the applicable payment deadline. After reasonable written notice and opportunity to remedy a material payment default, Stoneway may suspend the affected project where lawful and agree a revised schedule. Collection costs are recoverable only as permitted by law or awarded by the appropriate authority. Separate projects are not automatically suspended for a dispute on another project."},
+    {"title": "Changes, extra work and price adjustments", "body": "No additional charge, material substitution, omission, price increase or change of scope will be imposed unilaterally. Both parties must approve a written change order identifying the revised scope, price (or pricing method), taxes and schedule before the changed work proceeds, except urgent safety measures lawfully necessary to protect people or property. Document actual quantity adjustments for unit-price work using the agreed rates and written approval. For consumer estimates, Ontario's statutory 10% limit applies unless a lawful amendment for additional or different goods or services is agreed. Material and fuel increases alone do not authorize an automatic increase."},
+    {"title": "Work schedule, delays and coordination", "body": "The planned start and target completion dates appear in the agreement. Stoneway will use reasonable efforts to meet them and advise the Client promptly of material changes. Weather, supply disruptions, permit delays, concealed conditions, authorized changes and events genuinely beyond either party's reasonable control may justify a reasonable extension. Stoneway will mitigate avoidable delays and provide an updated schedule. The Client should request schedule changes as early as practicable, preferably at least 14 days ahead. Any unavoidable, reasonable additional cost caused by a requested change must be agreed in writing or otherwise lawfully recoverable."},
+    {"title": "Concealed conditions and safety", "body": "If Stoneway encounters unknown utilities, unsuitable soils, structural defects, water damage, hazardous materials or other conditions outside the agreed scope, it will stop the affected work as needed, make the area reasonably safe, notify the Client and propose options. No extra work proceeds without written authorization except permitted emergency safety measures. Any impact on cost or dates will be documented. Stoneway will not knowingly proceed with work that would be unsafe or violate applicable requirements. Declining recommended corrective work does not waive unrelated rights or warranties."},
+    {"title": "Client preparation, access and utilities", "body": "The Client will provide reasonably safe access to the agreed work area, remove vehicles and personal items, secure pets and advise Stoneway of known site restrictions and concealed private services. Water, electricity and other site services will be provided as expressly agreed. The Client need not remain on site but should designate a reachable representative who can give written instructions. Stoneway will give reasonable notice and opportunity to resolve access issues before rescheduling. No automatic waiting fee or fixed penalty applies; additional charges require written agreement or another lawful basis."},
+    {"title": "Permits, locates, approvals and compliance", "body": "Before starting, the parties will record who obtains and pays for required permits, zoning approvals, utility locates, inspections and any necessary professional design. Stoneway will confirm that required approvals and locates for its work are in place before proceeding and perform the work in accordance with applicable laws, codes and approved plans. The Client shall disclose known private utilities and provide necessary owner authorizations. Municipal utility valves or service posts are adjusted by the authorized utility or municipality where required; related cost and scheduling responsibilities must be agreed in writing."},
+    {"title": "Subcontractors, insurance and workmanship", "body": "Stoneway may engage suitably qualified subcontractors and remains responsible for the contracted work it delegates. The agreement or special conditions will identify known subcontracted trades and responsibility for their payment. Stoneway will maintain applicable worker coverage and commercial general liability insurance appropriate to the work, and provide evidence where applicable or reasonably requested. Work will be performed with reasonable care and skill, using agreed materials and safe work practices."},
+    {"title": "Existing property, protection and damage", "body": "The parties should identify existing damage, sensitive finishes, utilities and adjacent landscaping before work begins. Stoneway will take reasonable protective measures and repair or otherwise address damage for which it is responsible. Pre-existing defects and damage independently caused by disclosed site conditions or third parties are excluded to the extent they are not attributable to Stoneway. The Client should report concerns promptly; absence from the final inspection does not automatically waive a valid claim. Neither party is released from liability that cannot lawfully be excluded."},
+    {"title": "Landscaping, interlock and drainage conditions", "body": "Where applicable, the parties will agree on grading, drainage, tie-ins, elevations and limits of work before installation. Stoneway will seek positive drainage away from buildings where feasible within the agreed design and lawful discharge arrangements. Existing road/garage elevations, settlement, frost, roots and adjoining surfaces may limit feasible grading. If additional design, drainage works, root management or municipal involvement is needed, discuss options and authorize them in writing before proceeding. Root cutting requires necessary consent and approvals. Stoneway will provide installation-specific instructions for vehicle access, cleaning and maintenance."},
+    {"title": "Limited landscaping and interlock warranty", "body": "For Stoneway-installed interlock/hardscape, Stoneway provides a limited workmanship warranty of three years for breakage attributable to installation and one year for sinking, tilting or lateral movement attributable to installation, measured from actual completion. Normal efflorescence, temporary tire marks and normal weathering are not in themselves defects. Frost movement, root damage, external damage and misuse are excluded only to the extent not attributable to Stoneway's work. Sealing and routine sanding are excluded unless expressly included. This warranty is not restricted to a single claim; valid covered defects will be assessed and reasonably remedied. Statutory rights and applicable manufacturer warranties remain unaffected."},
+    {"title": "Renovation and other project warranties", "body": "Any express workmanship warranty for interior renovation or other services not covered by the landscaping clause, including its duration, coverage and exclusions, must be specified in the project particulars before signing. Provide applicable product and manufacturer warranty information and maintenance instructions. Notify Stoneway reasonably promptly of a suspected defect and provide reasonable access for assessment. An exclusion applies only to loss attributable to the excluded cause; it does not remove mandatory legal rights, warranties or remedies."},
+    {"title": "Inspection, deficiencies and handover", "body": "At actual completion the parties will arrange a walkthrough or equivalent written handover and record remaining deficiencies, agreed corrective work, responsible parties and expected resolution dates. Stoneway will address deficiencies for which it is responsible. A walkthrough, payment, absence from inspection or portal expiry does not waive a latent defect or statutory entitlement. Lawful payment, lien, holdback, warranty and dispute rights continue after completion."},
+    {"title": "Residential cancellation and deposit refunds", "body": "Where this is a residential consumer agreement, Stoneway permits cancellation from entering into the agreement until 15 calendar days after receipt of its signed copy, in addition to any longer or other rights provided by law. Where Ontario direct-agreement rules apply, statutory cancellation rights (including the applicable 10-day cooling-off period) and refund obligations take priority. If cancellation is received during Stoneway's voluntary period, it will refund the deposit within 15 calendar days of notice, subject only to lawfully recoverable work or materials specifically requested for delivery during that period. Supply all applicable prescribed cancellation information separately; this clause is not a substitute for a prescribed notice."},
+    {"title": "Other cancellation, termination and costs", "body": "Outside a statutory or agreed penalty-free cancellation period, a party may terminate in accordance with this agreement and applicable law. Give written notice and, where appropriate, a reasonable opportunity to remedy a material breach. Account for completed authorized work, provided materials and reasonable, documented non-recoverable costs lawfully payable, credit all deposits, minimize avoidable losses and refund any excess. No blanket deposit forfeiture, automatic liquidated damages or double recovery applies. If Stoneway cancels before mobilization without Client default, return unearned deposits; statutory rights and any legally recoverable remedies remain available."},
+    {"title": "Project photographs, privacy, signage and portal", "body": "Stoneway may document the work for delivery, quality control, warranty and project communications, handling personal information only for legitimate disclosed purposes and in accordance with applicable privacy requirements. Approved project records may be shared securely with the authorized Client. Marketing publication, identifiable photographs and advertising signs require separate voluntary consent; removal of a sign does not automatically trigger a penalty. The portal normally remains available for 15 days after the actual completion is recorded, then expires for that project. Stoneway will separately provide the signed agreement, required notices and invoices in a form the Client can retain. Portal expiry does not affect legal or warranty rights."},
+    {"title": "Dispute resolution and general provisions", "body": "Raise concerns in writing and allow a reasonable opportunity for discussion and resolution. Nothing prevents either party from exercising lawful consumer, lien, adjudication, court or other remedies. This agreement is governed by Ontario law and applicable federal Canadian law. It and its incorporated written schedules, applicable disclosures and signed change orders form the entire agreement. Changes and assignments require written agreement except as permitted by law. If a clause is unenforceable, the remainder continues to the extent lawful. Counterparts and electronic signatures may be used where legally permitted. Each party is free to obtain independent advice before signing."},
+]
+
+
+CONTRACT_PROJECT_TYPES = ["Residential", "Commercial"]
+CONTRACT_PAYMENT_DAYS = {"Residential": 7, "Commercial": 28}
+
+
+def ensure_contract_template(state):
+    """Upgrade only the previous stock template; preserve all custom terms and stored revisions."""
+    existing=state.get("contractTemplate")
+    if not existing or existing==LEGACY_DEFAULT_CONTRACT_TERMS:
+        state["contractTemplate"]=deepcopy(DEFAULT_CONTRACT_TERMS)
+        return True
+    return False
+
+
 def contract_template(state):
     """A copy keeps later template changes from altering prior contracts."""
-    return deepcopy(state.get("contractTemplate") or DEFAULT_CONTRACT_TERMS)
+    terms=state.get("contractTemplate")
+    return deepcopy(DEFAULT_CONTRACT_TERMS if not terms or terms==LEGACY_DEFAULT_CONTRACT_TERMS else terms)
 
 
 def default_contract_details(state, quote_version, project_id):
@@ -75,6 +112,9 @@ def default_contract_details(state, quote_version, project_id):
         "companySignatory": "",
         "companyTitle": "Authorized representative",
         "terms": contract_template(state),
+        "projectType": "Residential",
+        "invoiceDays": CONTRACT_PAYMENT_DAYS["Residential"],
+        "paymentSchedule": "Required deposit before mobilization; progress invoices for agreed work completed, with final account on completion, subject to applicable holdbacks and payment rights.",
         "specialConditions": "",
     }
 
@@ -93,6 +133,14 @@ def validate_contract_details(details, version):
     if not isinstance(details, dict):
         raise ValueError("Add terms and conditions to the contract.")
     validate_contract_terms(details.get("terms"))
+    if details.get("projectType") is not None and details["projectType"] not in CONTRACT_PROJECT_TYPES:
+        raise ValueError("Choose Residential or Commercial project type.")
+    if details.get("invoiceDays") is not None:
+        days=details["invoiceDays"]
+        if type(days) is not int or not 1<=days<=90:
+            raise ValueError("Invoice payment period must be 1 to 90 calendar days.")
+    if len(str(details.get("paymentSchedule",""))) > 4500:
+        raise ValueError("Keep the payment schedule under 4,500 characters.")
     try:
         start = date.fromisoformat(details["startDate"])
         end = date.fromisoformat(version["completion"])
@@ -582,10 +630,13 @@ def convert(state, doc_id, contract_details=None, expected_revision=None, target
     v = normalize_deposit(deepcopy(latest(source)))
     v.update(date=today(), createdAt=timestamp(), reason=f"Converted from {source['number']} R{len(source['versions'])}")
     if kind == "Invoice":
-        v["due"] = today(30)
+        # Snapshot the signed agreement's agreed invoice period; legacy contracts retain Net 30 default.
+        days=(v.get("contractDetails") or {}).get("invoiceDays")
+        v["due"] = today(days if type(days) is int and 1<=days<=90 else 30)
         v.pop("contractDetails", None)  # terms stay with the signed contract; invoices retain its source reference
     else:
         v["due"] = ""
+        v["company"]=deepcopy(state["company"])
         if target_completion is not None:
             v["completion"] = target_completion
         details = deepcopy(contract_details) if contract_details is not None else default_contract_details(state, v, source["projectId"])
@@ -1387,6 +1438,7 @@ def restore_demo_backup(content):
         if "contractTemplate" in state:
             validate_contract_terms(state["contractTemplate"])
         else:state["contractTemplate"]=deepcopy(DEFAULT_CONTRACT_TERMS)
+        ensure_contract_template(state)
         validate_notification_backup(state)
         state["users"]=[]  # exports never contain credentials
         state.pop("authMode",None)
@@ -1464,6 +1516,8 @@ class Store:
             state = self.load()
             changed=ensure_project_codes(state)
             if ensure_contact_portals(state):
+                changed=True
+            if ensure_contract_template(state):
                 changed=True
             if not changed:
                 return state
