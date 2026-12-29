@@ -9,6 +9,8 @@ import os
 import re
 import secrets
 import sqlite3
+from io import BytesIO
+from zipfile import BadZipFile, ZipFile
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -22,6 +24,19 @@ DOC_TYPES = ["Quote", "Contract", "Invoice"]
 PAYMENT_METHODS = ["E-transfer", "Cash", "Cheque", "Bank transfer", "Card", "Other"]
 CATEGORIES = ["Landscaping", "Hardscaping", "Interior renovation", "Exterior renovation", "Other"]
 FILE_TYPES = {"image/jpeg", "image/png", "image/webp", "application/pdf"}
+DOCUMENT_FILE_MIMES = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "csv": "text/csv",
+    "txt": "text/plain",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "webp": "image/webp",
+}
+DOCUMENT_CATEGORIES = ["Agreement / contract", "Quote / estimate", "Invoice / receipt", "Permit / approval", "Design / specification", "Other"]
 FILE_MAX = 3 * 1024 * 1024
 WORKSPACE_MAX = 28 * 1024 * 1024
 PROJECT_TIMEZONE = ZoneInfo("America/Toronto")
@@ -517,6 +532,8 @@ def scoped(state, role, project_ids=()):
         out["projects"] = deepcopy(state["projects"])
         for p in out["projects"]:
             p["email"] = p["phone"] = ""
+            # Documents may contain commercial information; employees retain the existing media access only.
+            p["files"] = [f for f in p["files"] if file_section(f) == "media"]
         return out
     allowed = set(project_ids)
     for p in state["projects"]:
@@ -538,15 +555,67 @@ def scoped(state, role, project_ids=()):
     return out
 
 
-def add_file(state, project_id, name, mime, content, category, shared):
-    if mime not in FILE_TYPES or not content or len(content) > FILE_MAX:
-        raise ValueError("Choose a JPG, PNG, WebP or PDF under 3 MB.")
+def file_section(record):
+    """Existing uploads remain in Photos & designs."""
+    return record.get("section", "media")
+
+
+def document_filename(name):
+    name = Path(str(name).replace("\\", "/")).name
+    if not name or any(ord(ch)<32 or ord(ch)==127 for ch in name) or len(name)>255:
+        raise ValueError("Choose a file with a valid filename.")
+    return name
+
+
+def validate_project_document(name, content):
+    """Determine a download MIME from an allowed extension and verify common formats.
+
+    Office documents are stored as files only, never opened or executed by the app.
+    """
+    extension=Path(name).suffix.lower().lstrip(".")
+    mime=DOCUMENT_FILE_MIMES.get(extension)
+    if not mime:
+        raise ValueError("Choose PDF, DOCX, XLSX, PPTX, CSV, TXT, JPG, PNG or WebP.")
+    if extension=="pdf" and b"%PDF-" not in content[:1024]:
+        raise ValueError(f"{name} is not a valid PDF file.")
+    if extension in {"docx","xlsx","pptx"}:
+        required={"docx":"word/document.xml","xlsx":"xl/workbook.xml","pptx":"ppt/presentation.xml"}[extension]
+        try:
+            with ZipFile(BytesIO(content)) as archive:
+                members=archive.namelist()
+                # Inspect names only; do not extract untrusted Office content.
+                if required not in members or "[Content_Types].xml" not in members or any("vbaproject.bin" in item.lower() for item in members):
+                    raise ValueError("Choose a standard non-macro Office document.")
+        except (BadZipFile, ValueError) as exc:
+            raise ValueError(f"{name} is not a supported non-macro Office document.") from exc
+    if extension in {"jpg","jpeg"} and not content.startswith(b"\xff\xd8"):
+        raise ValueError(f"{name} is not a valid JPEG image.")
+    if extension=="png" and not content.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError(f"{name} is not a valid PNG image.")
+    if extension=="webp" and not (content.startswith(b"RIFF") and content[8:12]==b"WEBP"):
+        raise ValueError(f"{name} is not a valid WebP image.")
+    return mime
+
+
+def add_file(state, project_id, name, mime, content, category, shared, section="media"):
+    if not content or len(content) > FILE_MAX:
+        raise ValueError("Each file must be non-empty and no larger than 3 MB.")
+    name=document_filename(name)
+    if section=="documents":
+        mime=validate_project_document(name,content)
+        if category not in DOCUMENT_CATEGORIES:
+            raise ValueError("Select a valid document category.")
+    elif section=="media":
+        if mime not in FILE_TYPES:
+            raise ValueError("Choose a JPG, PNG, WebP or PDF under 3 MB.")
+    else:
+        raise ValueError("Invalid project file section.")
     project = project_by_id(state, project_id)
     if not project:
         raise ValueError("Project unavailable.")
     project["files"].append({"id": uid(), "name": name, "mime": mime, "content": base64.b64encode(content).decode("ascii"),
-                             "category": category, "shared": bool(shared), "date": today()})
-    event(state, f"Uploaded {name}")
+                             "category": category, "shared": bool(shared), "date": today(), "section": section})
+    event(state, f"Uploaded {name} · {project.get('projectCode','Project')}")
 
 
 def password_hash(password):
@@ -625,13 +694,18 @@ def restore_demo_backup(content):
                     if not isinstance(t[key],str):raise ValueError("Invalid task data.")
                 date.fromisoformat(t["start"]);date.fromisoformat(t["end"])
             for f in p["files"]:
-                if f["mime"] not in FILE_TYPES or not f["id"] or not isinstance(f.get("shared"),bool):
+                section=file_section(f)
+                if section not in {"media","documents"} or not f["id"] or not isinstance(f.get("shared"),bool):
                     raise ValueError("Invalid file format.")
                 contents=base64.b64decode(f["content"],validate=True)
                 if not contents or len(contents)>FILE_MAX:
                     raise ValueError("Invalid file attachment size.")
                 for key in ("name","category","date"):
                     if not isinstance(f[key],str):raise ValueError("Invalid file data.")
+                if section=="media" and f["mime"] not in FILE_TYPES:
+                    raise ValueError("Invalid media file type.")
+                if section=="documents" and (f["mime"]!=validate_project_document(document_filename(f["name"]),contents) or f["category"] not in DOCUMENT_CATEGORIES):
+                    raise ValueError("Invalid uploaded document details.")
         docids=set();numbers=set()
         for d in state["docs"]:
             if d["id"] in docids or d["number"] in numbers or d["projectId"] not in ids or d["type"] not in DOC_TYPES or not d["versions"]:

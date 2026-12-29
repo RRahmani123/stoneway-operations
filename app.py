@@ -380,31 +380,46 @@ def task_editor(p, old=None):
         success_rerun(write(mutate,"Task saved.")[0])
 
 
-def project_files(p):
+def project_files(p, section="media"):
+    manual=section=="documents"
+    files=[f for f in p["files"] if M.file_section(f)==section]
+    if manual:
+        st.subheader("Uploaded project documents")
     if admin:
-        with st.expander("Upload photo or design",expanded=not bool(p["files"])):
-            with st.form("file_"+p["id"],clear_on_submit=True):
-                upload=st.file_uploader("Photo / PDF (max 3 MB)",type=["jpg","jpeg","png","webp","pdf"])
-                category=st.selectbox("File category",["Progress photo","Design drawing","Site plan","Other"])
-                shared=st.checkbox("Share with client")
-                submit=st.form_submit_button("Upload file",type="primary")
+        upload_label="Upload project documents" if manual else "Upload photo or design"
+        categories=M.DOCUMENT_CATEGORIES if manual else ["Progress photo","Design drawing","Site plan","Other"]
+        types=list(M.DOCUMENT_FILE_MIMES) if manual else ["jpg","jpeg","png","webp","pdf"]
+        with st.expander(upload_label,expanded=not bool(files)):
+            with st.form("file_"+section+"_"+p["id"],clear_on_submit=True):
+                uploads=st.file_uploader("Choose files (max 3 MB each)" if manual else "Photo / PDF (max 3 MB)",
+                    type=types,accept_multiple_files=manual,max_upload_size=M.FILE_MAX//(1024*1024),help="PDF, Word, Excel, PowerPoint, CSV, text and images." if manual else None)
+                category=st.selectbox("Document category" if manual else "File category",categories)
+                shared=st.checkbox("Share with client",help="Off by default. Only assigned clients on active projects can access shared files." if manual else None)
+                submit=st.form_submit_button("Upload documents" if manual else "Upload file",type="primary")
             if submit:
-                if upload:
-                    success_rerun(write(lambda s:M.add_file(s,p["id"],upload.name,upload.type,upload.getvalue(),category,shared),"File uploaded.")[0])
-                else:st.error("Choose a file.")
-    if not p["files"]:
-        st.info("No project photos or designs yet.")
+                batch=uploads if manual else ([uploads] if uploads else [])
+                if batch:
+                    def save_files(state):
+                        for upload in batch:
+                            M.add_file(state,p["id"],upload.name,upload.type,upload.getvalue(),category,shared,section=section)
+                    success_rerun(write(save_files,f"{len(batch)} file(s) uploaded.")[0])
+                else:
+                    st.error("Choose at least one file.")
+    if not files:
+        st.info("No uploaded project documents yet." if manual else "No project photos or designs yet.")
         return
-    columns=st.columns(3)
-    for j,f in enumerate(p["files"]):
-        with columns[j%3],st.container(border=True):
+    columns=st.columns(min(3,len(files)))
+    for j,f in enumerate(files):
+        with columns[j%len(columns)],st.container(border=True):
             file_bytes=base64.b64decode(f["content"])
-            if f["mime"].startswith("image/"):
+            if not manual and f["mime"].startswith("image/"):
                 st.image(file_bytes,width="stretch")
-            else:st.caption("PDF document")
-            st.write(f"**{f['name']}**")
-            st.caption(f"{f['category']} · {f['date']} · {'Shared' if f['shared'] else 'Team only'}")
-            st.download_button("Download",file_bytes,file_name=f["name"],mime=f["mime"],key="filedl_"+f["id"])
+            else:
+                st.caption(Path(f["name"]).suffix.removeprefix(".").upper()+" file")
+            st.text(f["name"])
+            visibility="Shared with client" if f["shared"] else ("Private · Admin only" if manual else "Team only")
+            st.caption(f"{f['category']} · {f['date']} · {visibility} · {len(file_bytes)/1024:.0f} KB")
+            st.download_button("Download",file_bytes,file_name=f["name"],mime=f["mime"],key="filedl_"+f["id"],width="stretch")
             if admin:
                 a,b=st.columns(2)
                 if a.button("Unshare" if f["shared"] else "Share",key="fileshare_"+f["id"]):
@@ -482,6 +497,9 @@ def projects_page():
         project_files(p)
     if admin or client:
         with tabs[3]:
+            project_files(p,section="documents")
+            st.divider()
+            st.subheader("Generated quotations, contracts and invoices")
             docs=[d for d in data["docs"] if d["projectId"]==p["id"]]
             if admin:
                 quotes=M.project_quotes(raw_state,pid)
@@ -506,7 +524,7 @@ def projects_page():
                     render_document(document,read_only=True,widget_prefix="client_"+pid)
                 elif st.button("Open selected document",key="opendoc_"+pid):
                     open_doc(doc_id)
-            else:st.info("No available documents.")
+            else:st.info("No generated documents yet.")
 
 
 def schedule_page():
@@ -683,7 +701,7 @@ def doc_editor(editing):
         a.text_input("Document No.",virtual["number"],disabled=True,key=tag+"_number")
         b.text_input("Revision",f"R{rev:02d}",disabled=True,key=tag+"_rev")
         if kind=="Quote":
-            approximate_start=c.date_input("Approximate start date",date_value(base.get("approximateStart") or project.get("start")),key=tag+"_approximate_start")
+            approximate_start=c.date_input("Approx. start date",date_value(base.get("approximateStart") or project.get("start")),key=tag+"_approximate_start")
             completion=date_value(project.get("end") or base.get("completion"))
         else:
             completion=c.date_input("Completion",date_value(base["completion"]),key=tag+"_completion")
@@ -936,12 +954,12 @@ def settings_page():
             success_rerun(write(update_terms,"Standard contract terms saved.")[0])
     st.subheader("Workspace backup")
     backup=copy.deepcopy(raw_state);backup.pop("users",None)
-    st.download_button("Export records (JSON)",json.dumps(backup,indent=2),file_name=f"stoneway-backup-{M.today()}.json",mime="application/json")
+    st.download_button("Export records (JSON)",json.dumps(backup,ensure_ascii=False,separators=(",",":")),file_name=f"stoneway-backup-{M.today()}.json",mime="application/json")
     if not SHARED:
         st.warning("Demo data is per browser session. This is NOT live shared storage or real account authentication.")
         with st.expander("Restore a previous demo backup"):
             st.caption("Restore a Stoneway export after an app update. Older projects without a recorded creation date receive an ID using the year of first assignment. Do not use this demo for confidential client data.")
-            restored=st.file_uploader("Workspace JSON export",type=["json"],key="restore_demo_json")
+            restored=st.file_uploader("Workspace JSON export",type=["json"],key="restore_demo_json",max_upload_size=M.WORKSPACE_MAX//(1024*1024))
             ready=st.checkbox("Replace the current demo workspace with the uploaded backup.",key="confirm_demo_restore")
             if st.button("Restore demo backup",disabled=not(restored and ready)):
                 try:

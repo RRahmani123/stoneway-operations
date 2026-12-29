@@ -39,7 +39,7 @@ def detail_rows(doc, version, rev):
         rows.append(("Invoice No.", doc["number"]))
     rows.append(("Revision", f"R{rev:02d}"))
     if kind == "Quote":
-        rows.append(("Approximate start date", pretty_date(version.get("approximateStart"))))
+        rows.append(("Approx. start date", pretty_date(version.get("approximateStart"))))
     else:
         rows.append(("Completion", pretty_date(version.get("completion"))))
     if doc.get("sourceRevision"):
