@@ -521,7 +521,7 @@ def seed():
     return s
 
 
-def scoped(state, role, project_ids=()):
+def scoped(state, role, project_ids=(), actor_id=None):
     """Return only records that this role should be able to render."""
     if role == "admin":
         return deepcopy(state)
@@ -532,8 +532,16 @@ def scoped(state, role, project_ids=()):
         out["projects"] = deepcopy(state["projects"])
         for p in out["projects"]:
             p["email"] = p["phone"] = ""
-            # Documents may contain commercial information; employees retain the existing media access only.
-            p["files"] = [f for f in p["files"] if file_section(f) == "media"]
+            # Employees can review their own submissions; team media remains
+            # accessible once approved. Other private/manual documents stay restricted.
+            visible_files=[]
+            for f in p["files"]:
+                own = bool(actor_id and f.get("uploadedById")==actor_id and f.get("uploadedByRole")=="employee")
+                if own or (file_section(f)=="media" and file_approval(f)=="Approved"):
+                    if not own:
+                        f.pop("reviewNote",None)
+                    visible_files.append(f)
+            p["files"] = visible_files
         return out
     allowed = set(project_ids)
     for p in state["projects"]:
@@ -542,7 +550,11 @@ def scoped(state, role, project_ids=()):
             copy["team"] = ""
             for task in copy["tasks"]:
                 task["assignee"] = ""
-            copy["files"] = [f for f in copy["files"] if f.get("shared")]
+            copy["files"] = [f for f in copy["files"] if f.get("shared") and file_approval(f)=="Approved"]
+            # Internal review notes and staff identities are never exposed to clients.
+            for f in copy["files"]:
+                for key in ("reviewNote","reviewedById","reviewedByName","uploadedById","uploadedByName","uploadedByRole"):
+                    f.pop(key,None)
             out["projects"].append(copy)
     visible = {p["id"] for p in out["projects"]}
     for d in state["docs"]:
@@ -558,6 +570,29 @@ def scoped(state, role, project_ids=()):
 def file_section(record):
     """Existing uploads remain in Photos & designs."""
     return record.get("section", "media")
+
+
+def file_approval(record):
+    """Previously uploaded administrator files keep their existing sharing status."""
+    return record.get("approvalStatus", "Approved")
+
+
+def pending_project_files(state):
+    """Pairs of project and file waiting for administrator review."""
+    return [(project, f) for project in state["projects"] for f in project["files"] if file_approval(f)=="Pending"]
+
+
+def _file_actor(state, actor_id, allowed_roles, demo=False):
+    """Validate against the server-owned active user record, not a submitted role."""
+    if demo and not state.get("users"):
+        actors={"demo-admin":{"id":"demo-admin","name":"Administrator (demo)","role":"admin"},
+                "demo-employee":{"id":"demo-employee","name":"Employee (demo)","role":"employee"}}
+        user=actors.get(actor_id)
+    else:
+        user=next((u for u in state.get("users",[]) if u["id"]==actor_id and u.get("active")),None)
+    if not user or user["role"] not in allowed_roles:
+        raise ValueError("You do not have permission to perform this file action.")
+    return user
 
 
 def document_filename(name):
@@ -597,7 +632,7 @@ def validate_project_document(name, content):
     return mime
 
 
-def add_file(state, project_id, name, mime, content, category, shared, section="media"):
+def add_file(state, project_id, name, mime, content, category, shared, section="media", uploader=None):
     if not content or len(content) > FILE_MAX:
         raise ValueError("Each file must be non-empty and no larger than 3 MB.")
     name=document_filename(name)
@@ -613,9 +648,67 @@ def add_file(state, project_id, name, mime, content, category, shared, section="
     project = project_by_id(state, project_id)
     if not project:
         raise ValueError("Project unavailable.")
-    project["files"].append({"id": uid(), "name": name, "mime": mime, "content": base64.b64encode(content).decode("ascii"),
-                             "category": category, "shared": bool(shared), "date": today(), "section": section})
-    event(state, f"Uploaded {name} · {project.get('projectCode','Project')}")
+    pending = bool(uploader and uploader["role"]=="employee")
+    record={"id": uid(), "name": name, "mime": mime, "content": base64.b64encode(content).decode("ascii"),
+            "category": category, "shared": bool(shared) and not pending, "date": today(), "section": section,
+            "approvalStatus": "Pending" if pending else "Approved", "uploadedAt": timestamp()}
+    if uploader:
+        record.update(uploadedById=uploader["id"],uploadedByName=uploader["name"],uploadedByRole=uploader["role"])
+        if not pending:
+            record.update(reviewedById=uploader["id"],reviewedByName=uploader["name"],reviewedAt=timestamp())
+    project["files"].append(record)
+    action="Submitted for review" if pending else "Uploaded"
+    event(state, f"{action}: {name} · {project.get('projectCode','Project')}")
+    return record["id"]
+
+
+def upload_project_file(state, project_id, name, mime, content, category, shared, section, actor_id, demo=False):
+    """Employees may submit files, but they cannot publish them."""
+    uploader=_file_actor(state,actor_id,{"admin","employee"},demo)
+    if not content or len(content)>FILE_MAX:
+        raise ValueError("Each file must be non-empty and no larger than 3 MB.")
+    if section=="media":
+        # Only permit media types in the photo/design section, even if a
+        # caller forges a filename or browser MIME.
+        true_mime=validate_project_document(document_filename(name),content)
+        if true_mime not in FILE_TYPES:
+            raise ValueError("Choose a valid JPG, PNG, WebP or PDF.")
+        mime=true_mime
+    return add_file(state,project_id,name,mime,content,category,shared,section,uploader=uploader)
+
+
+def _find_project_file(state, project_id, file_id):
+    project=project_by_id(state,project_id)
+    if not project:
+        raise ValueError("Project unavailable.")
+    f=next((f for f in project["files"] if f["id"]==file_id),None)
+    if not f:
+        raise ValueError("File no longer available.")
+    return project,f
+
+
+def review_project_file(state, project_id, file_id, approve, note, actor_id, demo=False):
+    reviewer=_file_actor(state,actor_id,{"admin"},demo)
+    project,f=_find_project_file(state,project_id,file_id)
+    if file_approval(f)!="Pending":
+        raise ValueError("This file has already been reviewed. Refresh the project.")
+    note=str(note or "").strip()
+    if len(note)>1000:
+        raise ValueError("Keep review notes under 1,000 characters.")
+    f.update(approvalStatus="Approved" if approve else "Rejected",
+             shared=bool(approve),reviewNote=note,reviewedById=reviewer["id"],
+             reviewedByName=reviewer["name"],reviewedAt=timestamp())
+    event(state,f"{f['approvalStatus']}: {f['name']} · {project.get('projectCode','Project')}")
+
+
+def set_project_file_sharing(state, project_id, file_id, shared, actor_id, demo=False):
+    _file_actor(state,actor_id,{"admin"},demo)
+    project,f=_find_project_file(state,project_id,file_id)
+    if file_approval(f)!="Approved":
+        raise ValueError("Approve the file before changing its client visibility.")
+    f["shared"]=bool(shared)
+    event(state,f"{'Shared' if shared else 'Unshared'}: {f['name']} · {project.get('projectCode','Project')}")
+
 
 
 def password_hash(password):
@@ -697,6 +790,8 @@ def restore_demo_backup(content):
                 section=file_section(f)
                 if section not in {"media","documents"} or not f["id"] or not isinstance(f.get("shared"),bool):
                     raise ValueError("Invalid file format.")
+                if file_approval(f) not in {"Pending","Approved","Rejected"} or (file_approval(f)!="Approved" and f.get("shared")):
+                    raise ValueError("Invalid file approval or sharing status.")
                 contents=base64.b64decode(f["content"],validate=True)
                 if not contents or len(contents)>FILE_MAX:
                     raise ValueError("Invalid file attachment size.")

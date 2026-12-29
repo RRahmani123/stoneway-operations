@@ -144,15 +144,14 @@ else:
                                       format_func=lambda pid: project_label(M.project_by_id(raw_state,pid)))
         allowed_ids = [chosen]
 
-data = M.scoped(raw_state, role, allowed_ids)
+actor_id = current_user["id"] if SHARED else f"demo-{role}"
+data = M.scoped(raw_state, role, allowed_ids, actor_id=actor_id)
 admin = role == "admin"
+employee = role == "employee"
 client = role == "client"
 
 
-def write(mutator, message="Saved."):
-    if not admin:
-        st.error("Administrator access required.")
-        return False, None
+def _commit(mutator, message="Saved."):
     try:
         new = copy.deepcopy(raw_state)
         result = mutator(new)
@@ -170,6 +169,25 @@ def write(mutator, message="Saved."):
     except Exception:
         st.error("Unable to save. Check database availability and refresh before retrying.")
         return False, None
+
+
+def write(mutator, message="Saved."):
+    if not admin:
+        st.error("Administrator access required.")
+        return False, None
+    return _commit(mutator,message)
+
+
+def upload_files(project_id, batch, category, shared, section):
+    if not (admin or employee):
+        st.error("Only administrators and employees can upload project files.")
+        return False,None
+    def save_files(state):
+        for upload in batch:
+            M.upload_project_file(state,project_id,upload.name,upload.type,upload.getvalue(),
+                                  category,shared if admin else False,section,actor_id,demo=not SHARED)
+    message=f"{len(batch)} file(s) submitted for administrator approval." if employee else f"{len(batch)} file(s) uploaded."
+    return _commit(save_files,message)
 
 
 def go(page, **values):
@@ -247,12 +265,14 @@ if not SHARED:
     st.sidebar.info("Demo · Sample data only")
 else:
     st.sidebar.caption(f"{user_name} · {role.title()}")
-pages = (["Overview"] if not client else []) + ["Projects","Schedule"] + (["Quotes","Contracts","Invoices","Payments","Company settings"] if admin else [])
+pages = (["Overview"] if not client else []) + ["Projects","Schedule"] + (["File approvals","Quotes","Contracts","Invoices","Payments","Company settings"] if admin else [])
 stored_page = SS.get("page", pages[0])
 if stored_page not in pages:
     stored_page = pages[0]
 nav_key = f"nav_{role}_{SS.get('nav_epoch',0)}"
 page = st.sidebar.radio("Workspace", pages, index=pages.index(stored_page), label_visibility="collapsed", key=nav_key)
+if admin:
+    st.sidebar.caption(f"Files awaiting approval: {len(M.pending_project_files(raw_state))}")
 if page != stored_page:
     SS["editing"] = None
 SS["page"] = page
@@ -285,11 +305,13 @@ def overview():
         cols[2].metric("In progress",sum(p["status"]=="In progress" for p in projects))
         cols[3].metric("Completed",sum(p["status"]=="Completed" for p in projects))
     if admin:
-        c,d=st.columns(2)
+        c,d,a=st.columns(3)
         if c.button("＋ New project",type="primary",width="stretch"):
             go("Projects", project_form=True, selected_project=None)
         if d.button("＋ New quote",width="stretch",disabled=not M.projects_without_quotes(raw_state),help="Only projects without a quotation can receive a new quote number."):
             new_quote()
+        if a.button(f"Review files ({len(M.pending_project_files(raw_state))})",width="stretch"):
+            go("File approvals")
     left,right=st.columns([1.4,1])
     with left:
         st.subheader("Project progress")
@@ -380,29 +402,96 @@ def task_editor(p, old=None):
         success_rerun(write(mutate,"Task saved.")[0])
 
 
+def file_review_controls(p,f,scope):
+    if not admin or M.file_approval(f)!="Pending":
+        return
+    with st.form(f"review_{scope}_{f['id']}"):
+        note=st.text_area("Review note (optional)",max_chars=1000,
+                          help="Visible to the employee who submitted this file, not to the client.")
+        a,b=st.columns(2)
+        approve=a.form_submit_button("Approve & share",type="primary",width="stretch")
+        reject=b.form_submit_button("Reject",width="stretch")
+    if approve or reject:
+        message="File approved and shared with the assigned active client." if approve else "File rejected. The client cannot access it."
+        success_rerun(write(lambda s:M.review_project_file(s,p["id"],f["id"],approve,note,actor_id,demo=not SHARED),message)[0])
+
+
+def render_project_file(p,f,scope):
+    key=f"{scope}_{p['id']}_{f['id']}"
+    file_bytes=base64.b64decode(f["content"])
+    manual=M.file_section(f)=="documents"
+    approval=M.file_approval(f)
+    if f["mime"].startswith("image/"):
+        try:
+            st.image(file_bytes,width="stretch")
+        except Exception:
+            st.caption("Image preview unavailable. Download the file to view it.")
+    else:
+        st.caption(Path(f["name"]).suffix.removeprefix(".").upper()+" file")
+    st.text(f["name"])
+    st.caption(f"{f['category']} · {f['date']} · {len(file_bytes)/1024:.0f} KB")
+    if not client:
+        if approval=="Pending":
+            st.warning("Pending admin approval")
+        elif approval=="Rejected":
+            st.error("Rejected — not shared")
+        else:
+            st.success("Approved · Shared with client" if f.get("shared") else
+                       ("Approved · Private" if manual else "Approved · Team only"))
+        if admin and f.get("uploadedByName"):
+            st.caption("Submitted by: "+f["uploadedByName"])
+        if f.get("reviewNote"):
+            st.caption("Review feedback: "+f["reviewNote"])
+        if admin and f.get("reviewedByName"):
+            st.caption("Reviewed by: "+f["reviewedByName"])
+    st.download_button("Download",file_bytes,file_name=f["name"],mime=f["mime"],
+                       key="filedl_"+key,width="stretch")
+    if not admin:
+        return
+    if approval=="Pending":
+        file_review_controls(p,f,scope)
+    if scope=="queue":
+        return
+    a,b=st.columns(2)
+    if approval=="Approved":
+        if a.button("Unshare" if f.get("shared") else "Share",key="fileshare_"+key):
+            success_rerun(write(lambda s:M.set_project_file_sharing(s,p["id"],f["id"],not f.get("shared"),actor_id,demo=not SHARED),"File visibility updated.")[0])
+    if b.button("Remove",key="fileremove_"+key):
+        SS["confirm_remove_file"]=f["id"]
+    if SS.get("confirm_remove_file")==f["id"]:
+        st.warning("Remove this file from the project?")
+        if st.button("Confirm removal",key="fileconfirm_"+key):
+            def remove(s):
+                project=M.project_by_id(s,p["id"])
+                project["files"]=[x for x in project["files"] if x["id"]!=f["id"]]
+                M.event(s,"Removed project file: "+f["name"])
+            SS.pop("confirm_remove_file",None)
+            success_rerun(write(remove,"File removed.")[0])
+
+
 def project_files(p, section="media"):
     manual=section=="documents"
     files=[f for f in p["files"] if M.file_section(f)==section]
     if manual:
         st.subheader("Uploaded project documents")
-    if admin:
+    if admin or employee:
         upload_label="Upload project documents" if manual else "Upload photo or design"
         categories=M.DOCUMENT_CATEGORIES if manual else ["Progress photo","Design drawing","Site plan","Other"]
         types=list(M.DOCUMENT_FILE_MIMES) if manual else ["jpg","jpeg","png","webp","pdf"]
         with st.expander(upload_label,expanded=not bool(files)):
             with st.form("file_"+section+"_"+p["id"],clear_on_submit=True):
-                uploads=st.file_uploader("Choose files (max 3 MB each)" if manual else "Photo / PDF (max 3 MB)",
-                    type=types,accept_multiple_files=manual,max_upload_size=M.FILE_MAX//(1024*1024),help="PDF, Word, Excel, PowerPoint, CSV, text and images." if manual else None)
+                if employee:
+                    st.caption("Your files will be submitted for administrator approval. Clients cannot see them until approved.")
+                uploads=st.file_uploader("Choose files (max 3 MB each)" if manual else "Photos / PDFs (max 3 MB each)",
+                    type=types,accept_multiple_files=True,max_upload_size=M.FILE_MAX//(1024*1024),
+                    help="PDF, Word, Excel, PowerPoint, CSV, text and images." if manual else None)
                 category=st.selectbox("Document category" if manual else "File category",categories)
-                shared=st.checkbox("Share with client",help="Off by default. Only assigned clients on active projects can access shared files." if manual else None)
-                submit=st.form_submit_button("Upload documents" if manual else "Upload file",type="primary")
+                shared=st.checkbox("Share with client",help="Only assigned clients on active projects can access shared files.") if admin else False
+                label=("Submit documents for approval" if manual else "Submit photos / designs for approval") if employee else ("Upload documents" if manual else "Upload file")
+                submit=st.form_submit_button(label,type="primary")
             if submit:
-                batch=uploads if manual else ([uploads] if uploads else [])
-                if batch:
-                    def save_files(state):
-                        for upload in batch:
-                            M.add_file(state,p["id"],upload.name,upload.type,upload.getvalue(),category,shared,section=section)
-                    success_rerun(write(save_files,f"{len(batch)} file(s) uploaded.")[0])
+                if uploads:
+                    success_rerun(upload_files(p["id"],uploads,category,shared,section)[0])
                 else:
                     st.error("Choose at least one file.")
     if not files:
@@ -411,30 +500,30 @@ def project_files(p, section="media"):
     columns=st.columns(min(3,len(files)))
     for j,f in enumerate(files):
         with columns[j%len(columns)],st.container(border=True):
-            file_bytes=base64.b64decode(f["content"])
-            if not manual and f["mime"].startswith("image/"):
-                st.image(file_bytes,width="stretch")
-            else:
-                st.caption(Path(f["name"]).suffix.removeprefix(".").upper()+" file")
-            st.text(f["name"])
-            visibility="Shared with client" if f["shared"] else ("Private · Admin only" if manual else "Team only")
-            st.caption(f"{f['category']} · {f['date']} · {visibility} · {len(file_bytes)/1024:.0f} KB")
-            st.download_button("Download",file_bytes,file_name=f["name"],mime=f["mime"],key="filedl_"+f["id"],width="stretch")
-            if admin:
-                a,b=st.columns(2)
-                if a.button("Unshare" if f["shared"] else "Share",key="fileshare_"+f["id"]):
-                    def toggle(s):next(x for x in M.project_by_id(s,p["id"])["files"] if x["id"]==f["id"])["shared"]=not f["shared"]
-                    success_rerun(write(toggle,"File visibility updated.")[0])
-                if b.button("Remove",key="fileremove_"+f["id"]):
-                    SS["confirm_remove_file"]=f["id"]
-                if SS.get("confirm_remove_file")==f["id"]:
-                    st.warning("Remove this file from the project?")
-                    if st.button("Confirm removal",key="fileconfirm_"+f["id"]):
-                        def remove(s):
-                            project=M.project_by_id(s,p["id"])
-                            project["files"]=[x for x in project["files"] if x["id"]!=f["id"]]
-                        SS.pop("confirm_remove_file",None)
-                        success_rerun(write(remove,"File removed.")[0])
+            render_project_file(p,f,"project_"+section)
+
+
+def file_approvals_page():
+    if not admin:
+        return
+    header("File approvals","Review employee-submitted photos, designs and documents before sharing them with clients.")
+    pending=M.pending_project_files(raw_state)
+    st.metric("Awaiting approval",len(pending))
+    if not pending:
+        st.success("All employee submissions have been reviewed.")
+        return
+    project_ids=list(dict.fromkeys(p["id"] for p,f in pending))
+    selected=st.selectbox("Filter project",["All projects"]+project_ids,
+                          format_func=lambda pid:pid if pid=="All projects" else project_label(M.project_by_id(raw_state,pid)))
+    pending=[(p,f) for p,f in pending if selected=="All projects" or p["id"]==selected]
+    pending.sort(key=lambda pair:pair[1].get("uploadedAt",pair[1].get("date","")),reverse=True)
+    cols=st.columns(min(2,len(pending)))
+    for j,(p,f) in enumerate(pending):
+        with cols[j%len(cols)],st.container(border=True):
+            st.markdown("**"+project_label(p)+"**")
+            if not M.active(p):
+                st.info("Project access is closed to the client.")
+            render_project_file(p,f,"queue")
 
 
 def projects_page():
@@ -473,7 +562,7 @@ def projects_page():
     SS["selected_project"]=pid
     p=M.project_by_id(data,pid)
     st.divider();st.subheader(p["name"]);st.caption(p.get("projectCode","")+" · "+p["status"]+" · "+p["address"])
-    tabs=st.tabs(["Overview","Schedule","Photos & designs"]+(["Documents"] if admin or client else []))
+    tabs=st.tabs(["Overview","Schedule","Photos & designs","Documents"])
     with tabs[0]:
         a,b=st.columns([1.5,1])
         a.write(p["description"] or "No description entered.")
@@ -495,9 +584,9 @@ def projects_page():
                     task_editor(p,next(t for t in p["tasks"] if t["id"]==tid))
     with tabs[2]:
         project_files(p)
-    if admin or client:
-        with tabs[3]:
-            project_files(p,section="documents")
+    with tabs[3]:
+        project_files(p,section="documents")
+        if admin or client:
             st.divider()
             st.subheader("Generated quotations, contracts and invoices")
             docs=[d for d in data["docs"] if d["projectId"]==p["id"]]
@@ -998,6 +1087,7 @@ def settings_page():
 if page=="Overview":overview()
 elif page=="Projects":projects_page()
 elif page=="Schedule":schedule_page()
+elif page=="File approvals" and admin:file_approvals_page()
 elif page in {"Quotes","Contracts","Invoices"} and admin:docs_page({"Quotes":"Quote","Contracts":"Contract","Invoices":"Invoice"}[page])
 elif page=="Payments" and admin:payments_page()
 elif page=="Company settings" and admin:settings_page()
